@@ -1,0 +1,173 @@
+MODULE Protobuf.Internal.Wire;
+(* Internal. The numbers of the protobuf encoding guide, both directions. A word is the 64 bits that
+   a varint or a fixed field carries, seen as an INTEGER. *)
+IMPORT SYSTEM, S := Protobuf.Internal.Status;
+
+CONST
+  (* The scalar types of a .proto file. *)
+  Int32* = 0; Int64* = 1; UInt32* = 2; UInt64* = 3; SInt32* = 4; SInt64* = 5; Bool* = 6; Enum* = 7;
+  Fixed32* = 8; Fixed64* = 9; SFixed32* = 10; SFixed64* = 11; Float* = 12; Double* = 13;
+
+  MaxVarint* = 10;                          (* LIMITS.md#fixed-by-the-standard *)
+  TwoTo23 = 800000H; TwoTo29 = 20000000H; TwoTo31 = 80000000H; TwoTo32* = 100000000H; TwoTo52 = 10000000000000H;      (* LIMITS.md#fixed-by-the-standard *)
+  FloatInfinity = 7F800000H;                 (* LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  (* A varint that arrives byte by byte. *)
+  Varint* = RECORD word*, count*: INTEGER END;
+
+PROCEDURE RealBits*(x: REAL): INTEGER;
+RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x))
+END RealBits;
+
+PROCEDURE BitsReal*(bits: INTEGER): REAL;
+RETURN SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, bits))
+END BitsReal;
+
+PROCEDURE ShiftRight(x, n: INTEGER): INTEGER;
+RETURN ORD(BITS(ASR(x, n)) * {0 .. 63 - n})
+END ShiftRight;
+
+(* ---- Varints ---- *)
+
+(* Take the next byte. Ok when the varint is complete, NeedInput when more bytes follow, Corrupt if it
+   has more than ten bytes or more than 64 bits. Longer forms than needed are legal. *)
+PROCEDURE Feed*(VAR v: Varint; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (v.count = MaxVarint - 1) & (b > 1) THEN status := S.Corrupt
+  ELSE
+    v.word := ORD(BITS(v.word) + BITS(LSL(b MOD 128, 7 * v.count))); INC(v.count);
+    IF b >= 128 THEN status := S.NeedInput ELSE status := S.Ok END
+  END
+RETURN status
+END Feed;
+
+(* The bytes that word takes, in the shortest form of the given kind. *)
+PROCEDURE Size*(kind, word: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF kind = S.Fixed32 THEN n := 4 ELSIF kind = S.Fixed64 THEN n := 8
+  ELSE n := 1; WHILE (word < 0) OR (word > 127) DO word := ShiftRight(word, 7); INC(n) END      (* LIMITS.md#fixed-by-the-standard *)
+  END
+RETURN n
+END Size;
+
+(* Append word to dst, which has room for it. *)
+PROCEDURE Put*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; kind, word: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  IF (kind = S.Fixed32) OR (kind = S.Fixed64) THEN
+    FOR i := 1 TO Size(kind, word) DO dst[used] := word MOD 256; INC(used); word := ASR(word, 8) END
+  ELSE
+    WHILE (word < 0) OR (word > 127) DO                                               (* LIMITS.md#fixed-by-the-standard *)
+      dst[used] := word MOD 128 + 128; INC(used); word := ShiftRight(word, 7)
+    END;
+    dst[used] := word; INC(used)
+  END
+END Put;
+
+(* ---- Between words and values ---- *)
+
+(* The binary64 encoding of the same value as a binary32 encoding. Exact, also for NaN payloads. *)
+PROCEDURE Widen(bits: INTEGER): INTEGER;
+VAR sign, exponent, fraction: INTEGER;
+BEGIN
+  sign := bits DIV TwoTo31; exponent := bits DIV TwoTo23 MOD 256; fraction := bits MOD TwoTo23;
+  IF exponent = 255 THEN exponent := 2047
+  ELSIF exponent > 0 THEN exponent := exponent + 896
+  ELSIF fraction > 0 THEN
+    exponent := 897;
+    WHILE fraction < TwoTo23 DO fraction := 2 * fraction; DEC(exponent) END;
+    fraction := fraction - TwoTo23
+  END
+RETURN LSL(sign, 63) + (exponent * TwoTo52 + fraction * TwoTo29)
+END Widen;
+
+(* The nearest binary32 encoding, ties to even. Overflow if a finite number would become infinite. *)
+PROCEDURE Narrow(bits: INTEGER; VAR short: INTEGER): INTEGER;
+VAR sign, exponent, fraction, unit, rest, result, status: INTEGER;
+BEGIN
+  sign := ORD(bits < 0) * TwoTo31; exponent := ASR(bits, 52) MOD 2048; fraction := bits MOD TwoTo52;
+  status := S.Ok;
+  IF exponent = 2047 THEN
+    result := FloatInfinity + fraction DIV TwoTo29;
+    IF (fraction # 0) & (fraction DIV TwoTo29 = 0) THEN INC(result, TwoTo23 DIV 2) END      (* still a NaN *)
+  ELSIF exponent < 873 THEN result := 0                   (* less than half of the smallest: LIMITS.md#fixed-by-the-standard *)
+  ELSE
+    fraction := fraction + TwoTo52;
+    IF exponent > 896 THEN unit := TwoTo29; result := (exponent - 897) * TwoTo23       (* LIMITS.md#fixed-by-the-standard *)
+    ELSE unit := LSL(TwoTo29, 897 - exponent); result := 0
+    END;
+    result := result + fraction DIV unit; rest := fraction MOD unit;
+    IF (rest > unit DIV 2) OR (rest = unit DIV 2) & ODD(result) THEN INC(result) END;
+    IF result >= FloatInfinity THEN status := S.Overflow END
+  END;
+  IF status = S.Ok THEN short := sign + result END
+RETURN status
+END Narrow;
+
+PROCEDURE Signed32(word: INTEGER): INTEGER;
+RETURN ASR(LSL(word, 32), 32)
+END Signed32;
+
+PROCEDURE Zigzag(x: INTEGER): INTEGER;
+RETURN ORD(BITS(LSL(x, 1)) / BITS(ASR(x, 63)))
+END Zigzag;
+
+PROCEDURE Unzigzag(word: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN x := ShiftRight(word, 1); IF ODD(word) THEN x := -x - 1 END
+RETURN x
+END Unzigzag;
+
+(* The wire type of a scalar type. *)
+PROCEDURE KindOf*(type: INTEGER): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  CASE type OF
+    Fixed32, SFixed32, Float: kind := S.Fixed32
+  | Fixed64, SFixed64, Double: kind := S.Fixed64
+  | Int32 .. Enum: kind := S.Varint
+  END
+RETURN kind
+END KindOf;
+
+(* The value that a word means. A 32-bit type keeps the low 32 bits of a varint, as the encoding guide
+   says. Bool gives 0 or 1. UInt64 and Fixed64 give the word itself, and Float and Double the bits of
+   the REAL. *)
+PROCEDURE Decode*(type, word: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN
+  CASE type OF
+    Int32, Enum, SFixed32: x := Signed32(word)
+  | Int64, UInt64, Fixed64, SFixed64, Double: x := word
+  | UInt32, Fixed32: x := word MOD TwoTo32
+  | SInt32: x := Unzigzag(word MOD TwoTo32)
+  | SInt64: x := Unzigzag(word)
+  | Bool: x := ORD(word # 0)
+  | Float: x := Widen(word MOD TwoTo32)
+  END
+RETURN x
+END Decode;
+
+(* The reverse. Overflow if the type cannot hold x. *)
+PROCEDURE Encode*(type, x: INTEGER; VAR word: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := S.Ok;
+  CASE type OF
+    Int32, Enum, SFixed32, SInt32:
+      IF (x < -TwoTo31) OR (x >= TwoTo31) THEN status := S.Overflow
+      ELSIF type = SFixed32 THEN word := x MOD TwoTo32
+      ELSIF type = SInt32 THEN word := Zigzag(x)
+      ELSE word := x                       (* a negative number is extended to 64 bits, so it takes ten bytes *)
+      END
+  | UInt32, Fixed32: IF (x < 0) OR (x >= TwoTo32) THEN status := S.Overflow ELSE word := x END
+  | SInt64: word := Zigzag(x)
+  | Float: status := Narrow(x, word)
+  | Int64, UInt64, Bool, Fixed64, SFixed64, Double: word := x
+  END
+RETURN status
+END Encode;
+END Protobuf.Internal.Wire.

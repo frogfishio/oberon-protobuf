@@ -1,0 +1,86 @@
+MODULE Main;
+IMPORT P := Protobuf, C := IO.Console, Text;
+
+CONST
+  (* Order *)
+  Id = 1; Customer = 2; Lines = 3; Ratings = 4; Stock = 5; Status = 6; Note = 7; Card = 8; Cash = 9;
+  (* Line *)
+  Name = 1; Count = 2;
+  (* the values of Status *)
+  Open = 0; Paid = 1;
+
+PROCEDURE Say(s: STRING);
+VAR ignored: INTEGER;
+BEGIN ignored := C.PrintLine(s)
+END Say;
+
+PROCEDURE PutLine(VAR b: P.Builder; name: STRING; count: INTEGER);
+BEGIN P.BeginMessage(b, Lines); P.PutString(b, Name, name); P.PutInt32(b, Count, count); P.EndMessage(b)
+END PutLine;
+
+PROCEDURE Build(VAR message: BYTES): INTEGER;
+VAR b: P.Builder; ratings: P.Ints; status: INTEGER;
+BEGIN
+  P.PutUInt32(b, Id, 1207); P.PutString(b, Customer, "Ada");
+  PutLine(b, "tea", 2); PutLine(b, "milk", 1);                                                  (* repeated messages: one after the other *)
+  P.AddInt(ratings, 5); P.AddInt(ratings, -1); P.PutSInt32s(b, Ratings, ratings);               (* repeated numbers: one list *)
+  P.BeginMessage(b, Stock); P.PutString(b, P.Key, "tea"); P.PutInt64(b, P.Value, 40); P.EndMessage(b);    (* each entry of a map *)
+  P.PutEnum(b, Status, Paid); P.PutString(b, Card, "4711");
+  status := P.Finish(b, message);
+  IF status # P.Ok THEN Say("field " + P.FailedField(b) + ": " + P.Describe(status)) END
+RETURN status
+END Build;
+
+PROCEDURE ShowLine(line: P.Message): INTEGER;
+VAR name: STRING; count, status: INTEGER;
+BEGIN
+  status := P.GetString(line, Name, name);
+  IF status = P.Ok THEN status := P.GetInt32(line, Count, count) END;
+  IF status = P.Ok THEN Say("  " + Text.FromInt(count) + " x " + name) END
+RETURN status
+END ShowLine;
+
+PROCEDURE Show(order: P.Message): INTEGER;
+VAR line, entry: P.Message; lines, stock: P.Messages; ratings: P.Ints; customer, note, card: STRING; status, state, i, sum, tea: INTEGER;
+BEGIN
+  status := P.GetString(order, Customer, customer);
+  IF status = P.Ok THEN status := P.GetMessages(order, Lines, lines) END;
+  IF status = P.Ok THEN status := P.GetSInt32s(order, Ratings, ratings) END;
+  IF status = P.Ok THEN status := P.GetMessages(order, Stock, stock) END;
+  IF status = P.Ok THEN status := P.GetEnum(order, Status, state) END;
+  IF status = P.Ok THEN status := P.GetString(order, Note, note) END;
+  IF status = P.Ok THEN
+    IF ~P.Has(order, Note) THEN note := "(none)" END;                                           (* optional: absent is not empty *)
+    FOR i := 0 TO P.Count(ratings) - 1 DO sum := sum + P.IntAt(ratings, i) END;
+    Say(customer + ", rating " + Text.FromInt(sum) + ", note " + note);
+    i := 0;
+    WHILE (status = P.Ok) & (i < P.Count(lines)) DO P.MessageAt(lines, i, line); status := ShowLine(line); INC(i) END
+  END;
+  IF status = P.Ok THEN
+    status := P.GetEntry(stock, "tea", entry);
+    IF status = P.Ok THEN status := P.GetInt64(entry, P.Value, tea) ELSIF status = P.Missing THEN status := P.Ok END
+  END;
+  IF status = P.Ok THEN Say("tea in stock: " + Text.FromInt(tea)) END;
+  IF status = P.Ok THEN
+    CASE P.LastOf(order, Card, Cash) OF                                                        (* oneof: the member that was sent last *)
+      Card: status := P.GetString(order, Card, card); IF status = P.Ok THEN Say("card " + card) END
+    | Cash: Say("cash")
+    | 0: Say("not chosen")
+    END;
+    IF state = Paid THEN Say("paid") ELSIF state = Open THEN Say("open") ELSE Say("status " + Text.FromInt(state)) END
+  END
+RETURN status
+END Show;
+
+PROCEDURE main(): INTEGER;
+VAR message: BYTES; order: P.Message; status, at: INTEGER;
+BEGIN
+  status := Build(message);
+  IF status = P.Ok THEN
+    status := P.Parse(message, order, at);
+    IF status = P.Ok THEN status := Show(order); IF status # P.Ok THEN Say(P.Describe(status)) END
+    ELSE Say(P.Describe(status) + " Byte " + Text.FromInt(at))
+    END
+  END
+RETURN status END main;
+END Main.

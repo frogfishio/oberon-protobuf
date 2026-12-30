@@ -1,0 +1,98 @@
+MODULE Dump;
+(* A line that shows the events of a message, as Events in tests/differential/src/Codec.ob writes it, and the
+   reading of the lines in Cases. *)
+IMPORT Cases, R := Protobuf.Reader, U := Bits.U64;
+
+TYPE
+  Line* = RECORD text*: ARRAY 8192 OF BYTE; used*: INTEGER END;
+  Case* = RECORD
+    delimited*: BOOLEAN;
+    data*: ARRAY 2048 OF BYTE; size*: INTEGER;
+    status*, at*: INTEGER;
+    dump*: Line
+  END;
+
+PROCEDURE Put*(VAR l: Line; b: INTEGER);
+BEGIN l.text[l.used] := b; INC(l.used)
+END Put;
+
+PROCEDURE Digits(VAR l: Line; x, count: INTEGER);
+VAR d, i: INTEGER;
+BEGIN
+  FOR i := count - 1 TO 0 BY -1 DO
+    d := ASR(x, 4 * i) MOD 16; IF d < 10 THEN Put(l, 48 + d) ELSE Put(l, 87 + d) END
+  END
+END Digits;
+
+PROCEDURE Hex(VAR l: Line; x: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  n := 1; WHILE (n < 16) & (ASR(x, 4 * n - 1) DIV 2 # 0) DO INC(n) END; Digits(l, x, n)
+END Hex;
+
+PROCEDURE Same*(a, b: Line): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := a.used = b.used; i := 0;
+  WHILE same & (i < a.used) DO same := a.text[i] = b.text[i]; INC(i) END
+RETURN same
+END Same;
+
+PROCEDURE Event*(VAR l: Line; src: ARRAY OF BYTE; e: R.Event);
+VAR i: INTEGER;
+BEGIN
+  IF e.kind = R.Data THEN
+    IF e.before = 0 THEN Put(l, ORD("=")) END;
+    FOR i := e.part.start TO e.part.start + e.part.count - 1 DO Digits(l, src[i], 2) END;
+    IF e.last THEN Put(l, ORD(".")) END
+  ELSE
+    CASE e.kind OF
+      R.Varint: Put(l, ORD("v"))
+    | R.Fixed32: Put(l, ORD("f"))
+    | R.Fixed64: Put(l, ORD("g"))
+    | R.Length: Put(l, ORD("l"))
+    | R.StartGroup: Put(l, ORD("("))
+    | R.EndGroup: Put(l, ORD(")"))
+    | R.StartMessage: Put(l, ORD("{"))
+    | R.EndMessage: Put(l, ORD("}"))
+    | R.EndPacked: Put(l, ORD("]"))
+    END;
+    Hex(l, e.number); Put(l, ORD(",")); Hex(l, e.offset); Put(l, ORD(",")); Hex(l, e.depth);
+    IF (e.kind = R.Length) OR (e.kind = R.StartMessage) THEN Put(l, ORD(",")); Hex(l, e.size)
+    ELSIF (e.kind = R.Varint) OR (e.kind = R.Fixed32) OR (e.kind = R.Fixed64) THEN
+      Put(l, ORD(",")); Hex(l, U.ToWord(e.word))
+    END
+  END
+END Event;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c < 58 THEN n := c - 48 ELSE n := c - 87 END
+RETURN n
+END Digit;
+
+PROCEDURE Number(VAR at, x: INTEGER);
+VAR negative: BOOLEAN;
+BEGIN
+  negative := Cases.All[at] = ORD("-"); IF negative THEN INC(at) END; x := 0;
+  WHILE Cases.All[at] # ORD(" ") DO x := 10 * x + Cases.All[at] - 48; INC(at) END;
+  IF negative THEN x := -x END; INC(at)
+END Number;
+
+(* Read the line that starts at at, and move at to the next one. *)
+PROCEDURE Next*(VAR at: INTEGER; VAR c: Case);
+BEGIN
+  c.delimited := Cases.All[at] = ORD("D"); INC(at, 2); c.size := 0;
+  IF Cases.All[at] = ORD("-") THEN INC(at)
+  ELSE
+    WHILE Cases.All[at] # ORD(" ") DO
+      c.data[c.size] := 16 * Digit(Cases.All[at]) + Digit(Cases.All[at + 1]); INC(c.size); INC(at, 2)
+    END
+  END;
+  INC(at); Number(at, c.status); Number(at, c.at); c.dump.used := 0;
+  IF Cases.All[at] = ORD("-") THEN INC(at)
+  ELSE WHILE Cases.All[at] # 10 DO Put(c.dump, Cases.All[at]); INC(at) END
+  END;
+  INC(at)
+END Next;
+END Dump.

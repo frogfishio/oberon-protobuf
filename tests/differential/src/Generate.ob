@@ -1,0 +1,263 @@
+MODULE Generate;
+(* Write tests/core/src/Cases.ob or tests/values/src/Cases.ob to standard output:  differential core | values
+   Every expectation comes from Codec. A line of the first file is one case for Protobuf.Reader:
+     S or D (one message, or delimited messages)  input  status  offset  events
+   A line of the second is one case for Protobuf.Parse, the typed calls and the builder:
+     input  status  offset  value  encoded-again
+   Bytes are hexadecimal, - stands for nothing, and = for the input again. *)
+IMPORT C := Codec, S := Samples, Out := IO.Console, IO, Bytes, Text;
+
+CONST Seed = 20261226; Most = 4000;
+
+VAR
+  case, line, again, output: C.Buffer;
+  all: ARRAY 1000000 OF BYTE; start: ARRAY Most + 1 OF INTEGER; cases, singles: INTEGER;
+
+(* ---- the inputs ---- *)
+
+PROCEDURE Keep;
+VAR k: INTEGER;
+BEGIN
+  FOR k := 0 TO case.n - 1 DO all[start[cases] + k] := case.at[k] END; start[cases + 1] := start[cases] + case.n; INC(cases)
+END Keep;
+
+(* End the message that was put together. Each is kept once. *)
+PROCEDURE Add;
+VAR i, k, size: INTEGER; known: BOOLEAN;
+BEGIN
+  known := FALSE; i := 0;
+  WHILE (i < cases) & ~known DO
+    size := start[i + 1] - start[i]; k := 0;
+    IF size = case.n THEN WHILE (k < size) & (all[start[i] + k] = case.at[k]) DO INC(k) END; known := k = size END;
+    INC(i)
+  END;
+  IF ~known THEN Keep END; case.n := 0
+END Add;
+
+PROCEDURE Hex(text: STRING);
+VAR i, d, value: INTEGER; half: BOOLEAN;
+BEGIN
+  half := FALSE; value := 0;
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF text[i] # " " THEN
+      d := ORD(text[i]) - 48; IF d > 9 THEN DEC(d, 39) END; value := value * 16 + d; half := ~half;
+      IF ~half THEN C.Put(case, value); value := 0 END
+    END
+  END
+END Hex;
+
+PROCEDURE AddHex(text: STRING);
+BEGIN Hex(text); Add
+END AddHex;
+
+PROCEDURE Repeat(text: STRING; count: INTEGER);
+BEGIN WHILE count > 0 DO Hex(text); DEC(count) END
+END Repeat;
+
+(* These bytes as the contents of field number. *)
+PROCEDURE Contents(number: INTEGER; hex: STRING);
+VAR mark: INTEGER;
+BEGIN mark := case.n; Hex(hex); C.Wrap(case, mark, number)
+END Contents;
+
+(* Every scalar type with every interesting word: alone, repeated and packed. *)
+PROCEDURE Scalars;
+VAR sort, kind, i, k, count, w, mark, times: INTEGER; words: ARRAY 40 OF INTEGER; known: BOOLEAN;
+
+  PROCEDURE Other(i: INTEGER): INTEGER;
+  VAR w: INTEGER;
+  BEGIN
+    CASE i OF 0: w := 7F800000H | 1: w := 0FF800000H | 2: w := 7FC00001H | 3: w := 7F800001H | 4: w := 800000H | 5: w := 7FFFFFH END
+  RETURN w
+  END Other;
+
+BEGIN
+  FOR sort := 1 TO 14 DO
+    kind := C.WireType(sort); count := 0;
+    FOR i := 0 TO S.Words + 5 DO
+      IF i < S.Words THEN w := S.word[i] ELSE w := Other(i - S.Words) END; IF kind = C.Fixed32 THEN w := w MOD 100000000H END;
+      known := FALSE; FOR k := 0 TO count - 1 DO known := known OR (words[k] = w) END; IF ~known THEN words[count] := w; INC(count) END
+    END;
+    FOR i := 0 TO count - 1 DO C.PutTag(case, sort, kind); C.PutValue(case, kind, words[i]); Add END;
+    FOR i := 0 TO count - 1 DO C.PutValue(case, kind, words[i]) END; C.Wrap(case, 0, sort + 20); Add;
+    FOR i := 0 TO 4 DO C.PutTag(case, sort + 20, kind); C.PutValue(case, kind, words[i]) END;
+    C.Wrap(case, case.n, sort + 20); mark := case.n; C.PutValue(case, kind, 7); C.Wrap(case, mark, sort + 20); Add;
+    C.PutValue(case, kind, 7); C.Wrap(case, 0, sort); Add;               (* packed, but the field is singular *)
+    FOR times := 0 TO 1 DO                                               (* cut inside a number *)
+      IF times = 1 THEN C.PutValue(case, kind, 300) END;
+      C.PutValue(case, kind, 300); DEC(case.n); C.Wrap(case, 0, sort + 20); IF times = 1 THEN Hex("0801") END; Add
+    END
+  END
+END Scalars;
+
+(* Put n as a varint of so many bytes. FALSE if that is too short for it. *)
+PROCEDURE Form(n, size: INTEGER): BOOLEAN;
+VAR mark: INTEGER; fits: BOOLEAN;
+BEGIN
+  mark := case.n; C.PutVarint(case, n); fits := case.n - mark <= size;
+  IF fits THEN S.Stretch(case, mark, size) ELSE case.n := 0 END
+RETURN fits
+END Form;
+
+(* Tags, lengths and values in every legal length, and one byte longer. *)
+PROCEDURE Lengths;
+VAR i, size, n: INTEGER;
+BEGIN
+  FOR i := 0 TO 4 DO
+    CASE i OF 0: n := 0 | 1: n := 5 | 2: n := 100000000H | 3: n := ORD({63}) | 4: n := -1 END;
+    FOR size := 1 TO 10 DO Hex("10"); IF Form(n, size) THEN Add ELSE case.n := 0 END END
+  END;
+  FOR size := 1 TO 10 DO IF Form(8, size) THEN Hex("05"); Add END END;
+  FOR size := 1 TO 10 DO IF Form(0FFFFFFFAH, size) THEN Hex("0178"); Add END END;
+  FOR size := 1 TO 10 DO
+    Hex("7a"); IF Form(3, size) THEN Hex("616263"); Add END;
+    Hex("7a"); IF Form(3, size) THEN Hex("616263"); C.Wrap(case, 0, 37); Add END;
+    IF Form(3, size) THEN C.Wrap(case, 0, 21); Add END
+  END;
+  Hex("10"); Repeat("80", 10); AddHex("00"); Hex("10"); Repeat("80", 9); AddHex("02"); Hex("10"); Repeat("ff", 9); AddHex("01");
+  Hex("10"); Repeat("ff", 9); AddHex("7f"); Hex("88"); Repeat("80", 9); AddHex("0001")
+END Lengths;
+
+(* Tags that are not legal, and lengths beyond the end, the limits and what protobuf allows. *)
+PROCEDURE Illegal;
+VAR i, mark: INTEGER;
+BEGIN
+  FOR i := 0 TO 7 DO C.Put(case, i); Repeat("00", 12); Add END; FOR i := 14 TO 15 DO C.Put(case, i); Repeat("00", 12); Add END;
+  C.PutVarint(case, 100000008H); AddHex("01"); C.PutVarint(case, ORD({3, 63})); AddHex("01");
+  FOR i := 0 TO 6 DO
+    Hex("7a"); CASE i OF 0: mark := 4 | 1: mark := 1000000H - 6 | 2: mark := 1000000H | 3: mark := 7FFFFFFFH | 4: mark := 80000000H
+      | 5: mark := ORD({63}) | 6: mark := -1 END;
+    C.PutVarint(case, mark); AddHex("616263")
+  END;
+  FOR i := 0 TO 2 DO
+    Hex("7a"); CASE i OF 0: mark := 4 | 1: mark := 7FFFFFFFH | 2: mark := -1 END;
+    C.PutVarint(case, mark); Hex("616263"); C.Wrap(case, 0, 17); AddHex("0801")
+  END
+END Illegal;
+
+(* Groups: empty, nested, not matched, not closed, at the depth limit and beyond. 9b06 begins group 99, and 9c06 ends it. *)
+PROCEDURE Groups;
+VAR mark: INTEGER;
+BEGIN
+  AddHex("9b069c06"); AddHex("0b08050c"); AddHex("9b069b069c069c06"); AddHex("9b069406"); AddHex("9b06"); AddHex("9c06"); AddHex("9b0693069c069406");
+  AddHex("9b060805"); AddHex("08050c"); AddHex("9b067a036162639c060805"); Repeat("9b06", 100); Repeat("9c06", 100); Add;
+  Repeat("9b06", 101); Repeat("9c06", 101); Add; Contents(17, "9b06"); AddHex("9c06"); Contents(17, "9b069c06"); Add; Contents(17, "9c06"); Add;
+  Hex("9b06"); Contents(17, "9c06"); AddHex("9c06"); AddHex("9301079401")
+END Groups;
+
+(* A message in count messages, as field number each time. *)
+PROCEDURE Nest(inner: STRING; count, number: INTEGER);
+BEGIN Hex(inner); WHILE count > 0 DO C.Wrap(case, 0, number); DEC(count) END
+END Nest;
+
+PROCEDURE Messages;
+VAR i: INTEGER;
+BEGIN
+  (* At the depth limit and beyond, also with groups in the innermost one. *)
+  FOR i := 99 TO 101 DO Nest("0805", i, 17); Add END; FOR i := 99 TO 100 DO Nest("9b069c06", i, 37); Add END;
+  (* A nested message in parts, right as a whole but not alone, and parts that must be merged. *)
+  Contents(17, "08"); Contents(17, "05"); Add;
+  Contents(17, "0805aa010101"); Hex("0809"); Contents(17, "0806aa0101021007"); Add;
+  Nest("0805", 2, 17); i := case.n; Hex("1006"); C.Wrap(case, i, 17); C.Wrap(case, i, 17); Add;
+  (* The last value counts, and a wrong wire type is noticed wherever it is. *)
+  AddHex("08010802"); AddHex("08010d00000000"); AddHex("0d000000000801"); Contents(15, "61"); Contents(15, "ff"); Contents(15, "62"); Add;
+  Contents(15, "61"); Hex("7801"); Contents(15, "ff"); Add; Contents(35, "61"); Contents(35, ""); Contents(35, "c3a9"); Add;
+  FOR i := 0 TO 383 DO C.Put(case, i MOD 128) END; C.Wrap(case, 0, 15); i := case.n;
+  FOR i := 0 TO 511 DO C.Put(case, i MOD 256) END; C.Wrap(case, case.n - 512, 16); Add
+END Messages;
+
+PROCEDURE Seeded;
+VAR i, depth, most: INTEGER;
+BEGIN
+  FOR i := 1 TO 330 DO
+    depth := 1 + S.Pick(3); most := 3; CASE S.Pick(3) OF 0: | 1: most := 5 | 2: most := 8 END; case.n := 0; S.Message(case, depth, most);
+    IF case.n < 500 THEN again := case; Add; case := again; S.Damage(case); Add END
+  END;
+  case.n := 0
+END Seeded;
+
+(* The delimited messages, which are kept even if they are not new. *)
+PROCEDURE Delimited;
+VAR i, k, count, size: INTEGER; from: ARRAY 5 OF INTEGER; messages: C.Buffer;
+
+  PROCEDURE KeepHex(text: STRING);
+  BEGIN Hex(text); Keep; case.n := 0
+  END KeepHex;
+
+  PROCEDURE KeepNumber(n: INTEGER);
+  BEGIN C.PutVarint(case, n); Keep; case.n := 0
+  END KeepNumber;
+
+BEGIN
+  FOR i := 1 TO 120 DO
+    count := 1 + S.Pick(3); messages.n := 0; from[0] := 0; FOR k := 1 TO count DO S.Message(messages, 2, 4); from[k] := messages.n END;
+    case.n := 0;
+    FOR k := 1 TO count DO S.Wide(case, from[k] - from[k - 1]); FOR size := from[k - 1] TO from[k] - 1 DO C.Put(case, messages.at[size]) END END;
+    IF case.n < 500 THEN Keep; S.Damage(case); Keep END
+  END;
+  case.n := 0;
+  KeepHex(""); KeepHex("00"); KeepHex("000000"); KeepHex("8000"); KeepHex("020801020801020801"); KeepHex("81800008"); KeepHex("030801"); KeepHex("050801");
+  KeepNumber(16777216); KeepNumber(16777217); KeepNumber(80000000H); KeepHex("ffffffffffffffffff01"); KeepHex("80808080808080808080");
+  KeepHex("019b069c06"); KeepHex("049b069c06");
+  FOR i := 0 TO 1 DO                          (* the second one without its first tag *)
+    Nest("0805", 101, 17); messages := case; case.n := 0; C.PutVarint(case, messages.n - 2 * i);
+    FOR k := 2 * i TO messages.n - 1 DO C.Put(case, messages.at[k]) END; Keep; case.n := 0
+  END
+END Delimited;
+
+(* ---- the lines ---- *)
+
+PROCEDURE Say(s: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(s) - 1 DO C.Put(output, ORD(s[i])) END
+END Say;
+
+PROCEDURE Write;
+VAR part: Bytes.Range; sent: INTEGER;
+BEGIN part.start := 0; part.count := output.n; ASSERT(Out.WriteAllRange(Out.Stdout, output.at, part, sent) = IO.Ok); output.n := 0
+END Write;
+
+PROCEDURE PutHex(b: C.Buffer);
+VAR i: INTEGER;
+BEGIN IF b.n = 0 THEN Say("-") END; FOR i := 0 TO b.n - 1 DO C.Hex(output, b.at[i], 2) END
+END PutHex;
+
+PROCEDURE PutLine;
+VAR i: INTEGER;
+BEGIN IF line.n = 0 THEN Say("-") END; FOR i := 0 TO line.n - 1 DO C.Put(output, line.at[i]) END
+END PutLine;
+
+PROCEDURE Same(a, b: C.Buffer): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF a.n = b.n THEN WHILE (i < a.n) & (a.at[i] = b.at[i]) DO INC(i) END END
+RETURN (a.n = b.n) & (i = a.n)
+END Same;
+
+PROCEDURE Line(i: INTEGER; values: BOOLEAN);
+VAR k, status, at: INTEGER;
+BEGIN
+  case.n := 0; FOR k := start[i] TO start[i + 1] - 1 DO C.Put(case, all[k]) END; line.n := 0; again.n := 0; Say("    ");
+  IF ~values THEN
+    IF i < singles THEN Say("S ") ELSE Say("D ") END; PutHex(case); C.Events(case, i >= singles, line, status, at);
+    Say(" " + Text.FromInt(status) + " " + Text.FromInt(at) + " "); PutLine
+  ELSE
+    PutHex(case); C.Whole(case, status, at, line, again); Say(" " + Text.FromInt(status) + " " + Text.FromInt(at) + " "); PutLine; Say(" ");
+    IF (case.n > 0) & Same(case, again) THEN Say("=") ELSE PutHex(again) END
+  END;
+  Say("\n"); Write
+END Line;
+
+(* Write the cases of tests/core or tests/values. *)
+PROCEDURE All*(name: STRING);
+VAR i, count: INTEGER;
+BEGIN
+  ASSERT((name = "core") OR (name = "values")); S.Seed(Seed);
+  (* Nothing, and two examples of the encoding guide: field 1 is 150, and field 2 is the string "testing". *)
+  Add; AddHex("089601"); AddHex("120774657374696e67");
+  Scalars; Lengths; Illegal; Groups; Messages; Seeded; singles := cases; Delimited;
+  IF name = "core" THEN count := cases ELSE count := singles END;
+  Say("MODULE Cases;\n(* Generated by tests/differential with the codec in it, which was written from the protobuf encoding guide.\n");
+  Say("   Do not edit. tests/differential/src/Generate.ob explains the lines. *)\n\nCONST Count* = " + Text.FromInt(count) + ";\n  All* = \"\"\"\n");
+  FOR i := 0 TO count - 1 DO Line(i, name = "values") END; Say("\n    \"\"\"::bytes;\nEND Cases.\n"); Write
+END All;
+END Generate.

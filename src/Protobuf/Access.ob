@@ -1,0 +1,249 @@
+MODULE Protobuf;
+(* Asking a Message for one value. If a field occurs several times, the last one counts, as protobuf
+   prescribes. Every call that can fail leaves its result variable unchanged on failure. WrongType if any
+   occurrence has a wire type that does not fit. *)
+IMPORT R := Protobuf.Reader, Texts := Text, UTF8 := Text.UTF8, U := Bits.U64;
+
+(* The next event of field number of the message itself. Done if there is none, and InvalidRange if there can be none. *)
+PROCEDURE Seek(VAR c: Cursor; number: INTEGER; VAR e: R.Event): INTEGER;
+VAR status: INTEGER; found: BOOLEAN;
+BEGIN
+  IF (number < 1) OR (number > MaxNumber) THEN status := InvalidRange
+  ELSE
+    REPEAT
+      status := Step(c, e);
+      found := (status = Ok) & (e.depth = 0) & (e.number = number) & (e.kind # R.EndGroup);
+      IF (status = Ok) & ~found THEN Pass(c, e) END
+    UNTIL (status # Ok) OR found
+  END
+RETURN status
+END Seek;
+
+(** The wire type of the last occurrence of field number: Varint, Fixed32, Fixed64, Length or Group. -1 if
+   there is none. *)
+PROCEDURE WireType*(m: Message; number: INTEGER): INTEGER;
+VAR c: Cursor; e: R.Event; kind: INTEGER;
+BEGIN
+  kind := -1; Begin(c, m, 0);
+  WHILE Seek(c, number, e) = Ok DO kind := e.kind; Pass(c, e) END
+RETURN kind
+END WireType;
+
+(** TRUE if field number is there at least once, with whatever wire type. *)
+PROCEDURE Has*(m: Message; number: INTEGER): BOOLEAN;
+RETURN WireType(m, number) >= 0
+END Has;
+
+(** The one of fields a and b that comes last in the message, or 0 if neither is there. For a oneof, where
+   only the last member counts. Nest the calls for more members: LastOf(m, LastOf(m, 4, 5), 6). *)
+PROCEDURE LastOf*(m: Message; a, b: INTEGER): INTEGER;
+VAR c: Cursor; e: R.Event; last: INTEGER;
+BEGIN
+  Begin(c, m, 0);
+  WHILE Step(c, e) = Ok DO
+    IF (e.depth = 0) & ((e.number = a) OR (e.number = b)) THEN last := e.number END;
+    Pass(c, e)
+  END
+RETURN last
+END LastOf;
+
+(* The last occurrence of a field with one number. If there is none, e is the number 0 of the kind. *)
+PROCEDURE Last(m: Message; number, kind: INTEGER; VAR e: R.Event): INTEGER;
+VAR c: Cursor; next: R.Event; status, result: INTEGER;
+BEGIN
+  next.kind := kind; e := next; result := Ok; Begin(c, m, 0); status := Seek(c, number, next);
+  WHILE status = Ok DO
+    IF next.kind # kind THEN result := WrongType ELSE e := next END;
+    Pass(c, next); status := Seek(c, number, next)
+  END;
+  IF status # Done THEN result := status END
+RETURN result
+END Last;
+
+(* ---- Numbers ---- *)
+
+(** Read an int32 field. Only the low 32 bits of a longer number count, as protobuf prescribes. An absent field gives 0. *)
+PROCEDURE GetInt32*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsInt32(e, x) END
+RETURN status
+END GetInt32;
+
+(** Read an int64 field. An absent field gives 0. *)
+PROCEDURE GetInt64*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsInt64(e, x) END
+RETURN status
+END GetInt64;
+
+(** Read a uint32 field: 0 .. 4294967295. Only the low 32 bits of a longer number count. An absent field gives 0. *)
+PROCEDURE GetUInt32*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsUInt32(e, x) END
+RETURN status
+END GetUInt32;
+
+(** Read a uint64 field, all of it. GetUInt64AsInt is easier if the numbers stay below 2^63. An absent field gives 0. *)
+PROCEDURE GetUInt64*(m: Message; number: INTEGER; VAR x: UINT64): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsUInt64(e, x) END
+RETURN status
+END GetUInt64;
+
+(** Read a sint32 field. Only the low 32 bits of a longer number count. An absent field gives 0. *)
+PROCEDURE GetSInt32*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsSInt32(e, x) END
+RETURN status
+END GetSInt32;
+
+(** Read a sint64 field. An absent field gives 0. *)
+PROCEDURE GetSInt64*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsSInt64(e, x) END
+RETURN status
+END GetSInt64;
+
+(** Read a bool field. Any number but 0 is TRUE. An absent field gives FALSE. *)
+PROCEDURE GetBool*(m: Message; number: INTEGER; VAR x: BOOLEAN): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsBool(e, x) END
+RETURN status
+END GetBool;
+
+(** Read an enum field, as the number of its value. It need not be one that you know. An absent field gives 0. *)
+PROCEDURE GetEnum*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Varint, e); IF status = Ok THEN status := R.AsEnum(e, x) END
+RETURN status
+END GetEnum;
+
+(** Read a fixed32 field: 0 .. 4294967295. An absent field gives 0. *)
+PROCEDURE GetFixed32*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Fixed32, e); IF status = Ok THEN status := R.AsFixed32(e, x) END
+RETURN status
+END GetFixed32;
+
+(** Read a fixed64 field, all of it. GetFixed64AsInt is easier if the numbers stay below 2^63. An absent field gives 0. *)
+PROCEDURE GetFixed64*(m: Message; number: INTEGER; VAR x: UINT64): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Fixed64, e); IF status = Ok THEN status := R.AsFixed64(e, x) END
+RETURN status
+END GetFixed64;
+
+(** Read a sfixed32 field. An absent field gives 0. *)
+PROCEDURE GetSFixed32*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Fixed32, e); IF status = Ok THEN status := R.AsSFixed32(e, x) END
+RETURN status
+END GetSFixed32;
+
+(** Read a sfixed64 field. An absent field gives 0. *)
+PROCEDURE GetSFixed64*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Fixed64, e); IF status = Ok THEN status := R.AsSFixed64(e, x) END
+RETURN status
+END GetSFixed64;
+
+(** Read a float field, as the REAL with the same value. An absent field gives 0. *)
+PROCEDURE GetFloat*(m: Message; number: INTEGER; VAR x: REAL): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Fixed32, e); IF status = Ok THEN status := R.AsFloat(e, x) END
+RETURN status
+END GetFloat;
+
+(** Read a double field. An absent field gives 0. *)
+PROCEDURE GetDouble*(m: Message; number: INTEGER; VAR x: REAL): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN status := Last(m, number, R.Fixed64, e); IF status = Ok THEN status := R.AsDouble(e, x) END
+RETURN status
+END GetDouble;
+
+(** Read a uint64 field as an INTEGER. Overflow if the number is above 9223372036854775807. An absent field gives 0. *)
+PROCEDURE GetUInt64AsInt*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR word: UINT64; status: INTEGER;
+BEGIN status := GetUInt64(m, number, word); IF status = Ok THEN IF ~U.ToInteger(word, x) THEN status := Overflow END END
+RETURN status
+END GetUInt64AsInt;
+
+(** Read a fixed64 field as an INTEGER. Overflow if the number is above 9223372036854775807. An absent field gives 0. *)
+PROCEDURE GetFixed64AsInt*(m: Message; number: INTEGER; VAR x: INTEGER): INTEGER;
+VAR word: UINT64; status: INTEGER;
+BEGIN status := GetFixed64(m, number, word); IF status = Ok THEN IF ~U.ToInteger(word, x) THEN status := Overflow END END
+RETURN status
+END GetFixed64AsInt;
+
+(* ---- Contents ---- *)
+
+(* The next occurrence of a field with contents: they are e.size bytes from offset start of m on. *)
+PROCEDURE SeekContents(VAR c: Cursor; number: INTEGER; VAR e: R.Event; VAR start: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Seek(c, number, e);
+  IF status = Ok THEN
+    IF e.kind = R.Length THEN start := R.Offset(c.r); Pass(c, e) ELSE status := WrongType END
+  END
+RETURN status
+END SeekContents;
+
+(** Read a bytes field. An absent field gives no bytes. It also gives the contents of a string, a message or packed numbers, unchecked. *)
+PROCEDURE GetBytes*(m: Message; number: INTEGER; VAR x: BYTES): INTEGER;
+VAR c: Cursor; e: R.Event; at, start, size, status: INTEGER;
+BEGIN
+  Begin(c, m, 0); status := SeekContents(c, number, e, at);
+  WHILE status = Ok DO start := at; size := e.size; status := SeekContents(c, number, e, at) END;
+  IF status = Done THEN x := Slice(m.wire, start, size); status := Ok END
+RETURN status
+END GetBytes;
+
+(** Read a string field. An absent field gives the empty string. InvalidUTF8 if any occurrence is not UTF-8. *)
+PROCEDURE GetString*(m: Message; number: INTEGER; VAR x: STRING): INTEGER;
+VAR c: Cursor; e: R.Event; at, bad, status: INTEGER; text: STRING;
+BEGIN
+  Begin(c, m, 0); status := SeekContents(c, number, e, at);
+  WHILE status = Ok DO
+    IF Texts.Decode(Slice(m.wire, at, e.size), text, bad) # UTF8.Ok THEN status := InvalidUTF8
+    ELSE status := SeekContents(c, number, e, at)
+    END
+  END;
+  IF status = Done THEN x := text; status := Ok END
+RETURN status
+END GetString;
+
+(* Read the contents of the Length event that Step just gave as a message, to its end. *)
+PROCEDURE CheckNested(VAR c: Cursor): INTEGER;
+VAR e: R.Event; status: INTEGER;
+BEGIN
+  status := R.Enter(c.r);
+  WHILE (status = Ok) & ((e.kind # R.EndMessage) OR (e.depth # 0)) DO
+    status := Step(c, e); IF status = Ok THEN Pass(c, e) END
+  END
+RETURN status
+END CheckNested;
+
+(** Read a nested message. If it was sent in several parts, x is all of them merged, as protobuf prescribes:
+   the last value of each field, and all elements of a repeated one. Corrupt or TooDeep if a part is
+   not a message: to learn where, call GetBytes and then Parse. Missing if there is none, and x is unchanged. *)
+PROCEDURE GetMessage*(m: Message; number: INTEGER; VAR x: Message): INTEGER;
+VAR c: Cursor; e: R.Event; nested: Message; status, start: INTEGER; found: BOOLEAN;
+BEGIN
+  Begin(c, m, 0); status := Seek(c, number, e);
+  WHILE status = Ok DO
+    IF e.kind # R.Length THEN status := WrongType
+    ELSE
+      (* Each part is checked alone. Joined, a cut part and the next one could look right. *)
+      found := TRUE; start := R.Offset(c.r); status := CheckNested(c);
+      IF status = Ok THEN
+        nested.wire := Surrender(nested.wire) + Slice(m.wire, start, e.size); status := Seek(c, number, e)
+      END
+    END
+  END;
+  IF status = Done THEN
+    IF ~found THEN status := Missing
+    ELSE nested.limits := m.limits; nested.level := m.level + 1; x := nested; status := Ok
+    END
+  END
+RETURN status
+END GetMessage;
+END Protobuf.

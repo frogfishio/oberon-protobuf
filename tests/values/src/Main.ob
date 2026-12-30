@@ -1,0 +1,556 @@
+MODULE Main;
+(* Whole messages: the builder, Parse, and the typed calls, with an allocating heap. *)
+IMPORT SYSTEM, Cases, Show, P := Protobuf, R := Protobuf.Reader, W := Protobuf.Writer, Text, U := Bits.U64;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c < 58 THEN n := c - 48 ELSE n := c - 87 END
+RETURN n
+END Digit;
+
+(* The bytes that a hexadecimal text names. Spaces are ignored. *)
+PROCEDURE X(hex: STRING): BYTES;
+VAR s: Show.Sink; i: INTEGER;
+BEGIN
+  WHILE i < LEN(hex) DO
+    IF hex[i] = " " THEN INC(i) ELSE Show.Put(s, 16 * Digit(ORD(hex[i])) + Digit(ORD(hex[i + 1]))); INC(i, 2) END
+  END
+RETURN Show.All(s)
+END X;
+
+PROCEDURE Parsed(hex: STRING; VAR m: P.Message);
+VAR at: INTEGER;
+BEGIN ASSERT((P.Parse(X(hex), m, at) = P.Ok) & (at = -1))
+END Parsed;
+
+(* ---- The cases of tests/differential ---- *)
+
+PROCEDURE AllCases;
+VAR at, i, status, errorAt, found, foundAt: INTEGER; data, dump, again, message: BYTES; m, old: P.Message; b: P.Builder; s: Show.Sink;
+
+  PROCEDURE Token(): BYTES;
+  VAR s: Show.Sink;
+  BEGIN
+    WHILE (Cases.All[at] # 32) & (Cases.All[at] # 10) DO Show.Put(s, Cases.All[at]); INC(at) END; INC(at)
+  RETURN Show.All(s)
+  END Token;
+
+  PROCEDURE HexToken(): BYTES;
+  VAR hex, result: BYTES; s: Show.Sink; i: INTEGER;
+  BEGIN
+    hex := Token();
+    IF hex = Text.Encode("=") THEN result := data
+    ELSIF hex # Text.Encode("-") THEN
+      FOR i := 0 TO LEN(hex) DIV 2 - 1 DO Show.Put(s, 16 * Digit(hex[2 * i]) + Digit(hex[2 * i + 1])) END; result := Show.All(s)
+    END
+  RETURN result
+  END HexToken;
+
+  PROCEDURE Number(): INTEGER;
+  VAR x, bad: INTEGER; text: STRING;
+  BEGIN ASSERT(Text.Decode(Token(), text, bad) = 0); ASSERT(Text.ParseInt(text, x, bad) = 0)
+  RETURN x
+  END Number;
+
+BEGIN
+  Parsed("0807", old);
+  FOR i := 1 TO Cases.Count DO
+    data := HexToken(); status := Number(); errorAt := Number(); dump := Token(); again := HexToken();
+    IF dump = Text.Encode("-") THEN dump := X("") END;
+    m := old; found := P.Parse(data, m, foundAt);
+    ASSERT(found = status); ASSERT(foundAt = errorAt);
+    IF status = P.Ok THEN
+      ASSERT(P.Encoded(m) = data);
+      Show.Message(s, b, m); ASSERT(Show.All(s) = dump);
+      ASSERT(P.Finish(b, message) = P.Ok); ASSERT(message = again)
+    ELSE ASSERT(P.Encoded(m) = X("0807"))          (* m is unchanged *)
+    END
+  END;
+  ASSERT(at = LEN(Cases.All))
+END AllCases;
+
+(* ---- Typed calls ---- *)
+
+(* The status of each typed call, one letter each: o Ok, m Missing, w WrongType, v Overflow, c Corrupt,
+   t InvalidUTF8, d TooDeep, i InvalidRange. A call that fails must leave its variable alone. The first line has the calls
+   for one value, from int32 to message, and the second those for lists. *)
+PROCEDURE Probe(m: P.Message; number: INTEGER): STRING;
+VAR all: STRING; status, int: INTEGER; word: UINT64; truth: BOOLEAN; real: REAL; text: STRING; data: BYTES; x: P.Message;
+    ints: P.Ints; words: P.Words; reals: P.Reals; bools: P.Bools; texts: P.Strings; datas: P.ByteStrings; ms: P.Messages;
+
+  PROCEDURE Note(changed: BOOLEAN);
+  VAR letter: STRING;
+  BEGIN
+    IF status = P.Ok THEN letter := "o"
+    ELSE
+      ASSERT(~changed);
+      CASE status OF
+        P.Missing: letter := "m" | P.WrongType: letter := "w" | P.Overflow: letter := "v" | P.Corrupt: letter := "c"
+      | P.InvalidUTF8: letter := "t" | P.TooDeep: letter := "d" | P.InvalidRange: letter := "i"
+      END
+    END;
+    all := all + letter
+  END Note;
+
+  PROCEDURE Int(s: INTEGER);
+  BEGIN status := s; Note(int # 77); int := 77
+  END Int;
+
+  PROCEDURE Word(s: INTEGER);
+  BEGIN status := s; Note(word # U.FromWord(9)); word := U.FromWord(9)
+  END Word;
+
+  PROCEDURE Real(s: INTEGER);
+  BEGIN status := s; Note(real # 7.5); real := 7.5
+  END Real;
+
+  PROCEDURE Ints(s: INTEGER);
+  VAR new: P.Ints;
+  BEGIN status := s; Note(P.Count(ints) # 1); P.AddInt(new, 5); ints := new
+  END Ints;
+
+  PROCEDURE Words(s: INTEGER);
+  VAR new: P.Words;
+  BEGIN status := s; Note(P.Count(words) # 1); P.AddWord(new, U.FromWord(5)); words := new
+  END Words;
+
+  PROCEDURE Reals(s: INTEGER);
+  VAR new: P.Reals;
+  BEGIN status := s; Note(P.Count(reals) # 1); P.AddReal(new, 5.0); reals := new
+  END Reals;
+
+BEGIN
+  int := 77; word := U.FromWord(9); real := 7.5; text := "old"; data := X("77"); Parsed("0807", x);
+  Int(P.GetInt32(m, number, int)); Int(P.GetInt64(m, number, int)); Int(P.GetUInt32(m, number, int));
+  Word(P.GetUInt64(m, number, word)); Int(P.GetSInt32(m, number, int)); Int(P.GetSInt64(m, number, int));
+  status := P.GetBool(m, number, truth); Note(truth); Int(P.GetEnum(m, number, int));
+  Int(P.GetFixed32(m, number, int)); Word(P.GetFixed64(m, number, word)); Int(P.GetSFixed32(m, number, int));
+  Int(P.GetSFixed64(m, number, int)); Real(P.GetFloat(m, number, real)); Real(P.GetDouble(m, number, real));
+  Int(P.GetUInt64AsInt(m, number, int)); Int(P.GetFixed64AsInt(m, number, int));
+  status := P.GetString(m, number, text); Note(text # "old"); status := P.GetBytes(m, number, data); Note(data # X("77"));
+  status := P.GetMessage(m, number, x); Note(P.Encoded(x) # X("0807")); all := all + " ";
+
+  P.AddInt(ints, 5); P.AddWord(words, U.FromWord(5)); P.AddReal(reals, 5.0); P.AddBool(bools, TRUE);
+  Parsed("0a0161", x); ASSERT((P.GetStrings(x, 1, texts) = P.Ok) & (P.GetByteStrings(x, 1, datas) = P.Ok));
+  Parsed("0a00", x); ASSERT(P.GetMessages(x, 1, ms) = P.Ok);
+  Ints(P.GetInt32s(m, number, ints)); Ints(P.GetInt64s(m, number, ints)); Ints(P.GetUInt32s(m, number, ints));
+  Words(P.GetUInt64s(m, number, words)); Ints(P.GetSInt32s(m, number, ints)); Ints(P.GetSInt64s(m, number, ints));
+  status := P.GetBools(m, number, bools); Note((P.Count(bools) # 1) OR ~P.BoolAt(bools, 0)); Ints(P.GetEnums(m, number, ints));
+  Ints(P.GetFixed32s(m, number, ints)); Words(P.GetFixed64s(m, number, words)); Ints(P.GetSFixed32s(m, number, ints));
+  Ints(P.GetSFixed64s(m, number, ints)); Reals(P.GetFloats(m, number, reals)); Reals(P.GetDoubles(m, number, reals));
+  status := P.GetStrings(m, number, texts); Note((P.Count(texts) # 1) OR (P.StringAt(texts, 0) # "a"));
+  status := P.GetByteStrings(m, number, datas); Note((P.Count(datas) # 1) OR (P.BytesAt(datas, 0) # X("61")));
+  status := P.GetMessages(m, number, ms); Note(P.Count(ms) # 1)
+RETURN all
+END Probe;
+
+(* An absent field gives the default, whatever the variable had. Only a message is Missing. *)
+PROCEDURE Absent;
+VAR m, x: P.Message; n: INTEGER; word: UINT64; real: REAL; truth: BOOLEAN; s: STRING; data: BYTES; ints: P.Ints;
+
+  PROCEDURE Zero(status: INTEGER);
+  BEGIN ASSERT(status = P.Ok); ASSERT(n = 0); n := 9
+  END Zero;
+
+BEGIN
+  Parsed("0801 13 2805 14", m); n := 9;                                                    (* field 5 is only in the group *)
+  Zero(P.GetInt32(m, 5, n)); Zero(P.GetInt64(m, 5, n)); Zero(P.GetUInt32(m, 5, n)); Zero(P.GetSInt32(m, 5, n)); Zero(P.GetSInt64(m, 5, n)); Zero(P.GetEnum(m, 5, n));
+  Zero(P.GetFixed32(m, 5, n)); Zero(P.GetSFixed32(m, 5, n)); Zero(P.GetSFixed64(m, 5, n)); Zero(P.GetUInt64AsInt(m, 5, n)); Zero(P.GetFixed64AsInt(m, 5, n));
+  word := U.FromWord(9); ASSERT((P.GetUInt64(m, 5, word) = P.Ok) & (word = U.FromWord(0))); word := U.FromWord(9); ASSERT((P.GetFixed64(m, 5, word) = P.Ok) & (word = U.FromWord(0)));
+  real := 7.5; ASSERT((P.GetFloat(m, 5, real) = P.Ok) & (real = 0.0)); real := 7.5; ASSERT((P.GetDouble(m, 5, real) = P.Ok) & (real = 0.0));
+  truth := TRUE; ASSERT((P.GetBool(m, 5, truth) = P.Ok) & ~truth); s := "old"; ASSERT((P.GetString(m, 5, s) = P.Ok) & (s = ""));
+  data := X("77"); ASSERT((P.GetBytes(m, 5, data) = P.Ok) & (LEN(data) = 0)); P.AddInt(ints, 5); ASSERT((P.GetInt32s(m, 5, ints) = P.Ok) & (P.Count(ints) = 0));
+  Parsed("0807", x); ASSERT((P.GetMessage(m, 5, x) = P.Missing) & (P.Encoded(x) = X("0807"))); ASSERT(~P.Has(m, 5) & P.Has(m, 1));
+
+  (* A number that no field can have is a mistake of the program, not an absent field. *)
+  ASSERT((Probe(m, 0) = "iiiiiiiiiiiiiiiiiii iiiiiiiiiiiiiiiii") & (Probe(m, -1) = Probe(m, 0)) & (Probe(m, P.MaxNumber + 1) = Probe(m, 0)));
+  ASSERT(~P.Has(m, 0) & (P.WireType(m, -1) = -1) & (P.LastOf(m, 0, -1) = 0))
+END Absent;
+
+PROCEDURE Typed;
+VAR m, x, fresh: P.Message; n, at, number: INTEGER; s: STRING; map: P.Messages;
+
+  PROCEDURE Ask(hex: STRING; want: STRING);
+  BEGIN Parsed(hex, m); ASSERT(Probe(m, 1) = want)
+  END Ask;
+
+BEGIN
+  (* int32 int64 uint32 uint64 sint32 sint64 bool enum, fixed32 fixed64 sfixed32 sfixed64 float double, uint64 and
+     fixed64 as INTEGER, string bytes message *)
+  Ask("", "oooooooooooooooooom ooooooooooooooooo");
+  Ask("0801", "oooooooowwwwwwowwww oooooooowwwwwwwww");
+  Ask("08ffffffffffffffffff01", "oooooooowwwwwwvwwww oooooooowwwwwwwww");
+  Ask("0d01000000", "wwwwwwwwowowowwwwww wwwwwwwwowowowwww");
+  Ask("090100000000000000", "wwwwwwwwwowowowowww wwwwwwwwwowowowww");
+  Ask("0900000000000000ff", "wwwwwwwwwowowowvwww wwwwwwwwwowowowww");
+  Ask("0b0c", "wwwwwwwwwwwwwwwwwww wwwwwwwwwwwwwwwww");
+  Ask("0a00", "wwwwwwwwwwwwwwwwooo ooooooooooooooooo");
+  Ask("0a0161", "wwwwwwwwwwwwwwwwooc ooooooooccccccooc");
+  Ask("0a01ff", "wwwwwwwwwwwwwwwwtoc cccccccccccccctoc");
+  Ask("0a080801080108010801", "wwwwwwwwwwwwwwwwooo ooooooooooooooooo");
+
+  ASSERT((Probe(fresh, 1) = "oooooooooooooooooom ooooooooooooooooo") & (LEN(P.Encoded(fresh)) = 0));
+  
+
+  (* One copy that is not UTF-8 is enough, wherever it is. *)
+  s := "old"; Parsed("0a01ff 0a0161", m); ASSERT((P.GetString(m, 1, s) = P.InvalidUTF8) & (s = "old"));
+  Parsed("0a0161 0a01ff 0a0162", m); ASSERT((P.GetString(m, 1, s) = P.InvalidUTF8) & (s = "old"));
+  Parsed("0a0161 0a0162", m); ASSERT((P.GetString(m, 1, s) = P.Ok) & (s = "b"));
+
+  (* Wire types, presence, and the last member of a oneof: 4, 5, 4, 6 with a 5 inside a group. *)
+  Parsed("2001 2a00 2002 350000000033 2801 34", m);
+  ASSERT((P.WireType(m, 4) = P.Varint) & (P.WireType(m, 5) = P.Length) & (P.WireType(m, 6) = P.Group) & (P.WireType(m, 7) = -1));
+  ASSERT(P.Has(m, 4) & ~P.Has(m, 7) & (P.LastOf(m, 4, 5) = 4) & (P.LastOf(m, 5, 4) = 4) & (P.LastOf(m, 6, 4) = 6));
+  ASSERT((P.LastOf(m, 7, 5) = 5) & (P.LastOf(m, 7, 8) = 0) & (P.LastOf(m, P.LastOf(m, 4, 5), 6) = 6));
+  Parsed("0d00000000 1100000000000000 00", m); ASSERT((P.WireType(m, 1) = P.Fixed32) & (P.WireType(m, 2) = P.Fixed64));
+
+  (* A map: the last entry with a key counts, and an absent key is the empty string. *)
+  Parsed("0a050a0161 1001 0a050a0162 1002 0a050a0161 1003 0a02 1004", m); ASSERT(P.GetMessages(m, 1, map) = P.Ok);
+  ASSERT((P.Count(map) = 4) & (P.GetEntry(map, "a", x) = P.Ok) & (P.GetInt32(x, P.Value, n) = P.Ok) & (n = 3));
+  ASSERT((P.GetEntry(map, "", x) = P.Ok) & (P.GetInt32(x, P.Value, n) = P.Ok) & (n = 4));
+  ASSERT((P.GetEntry(map, "c", x) = P.Missing) & (P.GetInt32(x, P.Value, n) = P.Ok) & (n = 4));
+  Parsed("0a050a0161 1001 0a02 0801", m); ASSERT((P.GetMessages(m, 1, map) = P.Ok) & (P.GetEntry(map, "a", x) = P.WrongType));
+
+  (* A result may replace the message it comes from. *)
+  Parsed("0a040a020805", m); ASSERT((P.GetMessage(m, 1, m) = P.Ok) & (P.GetMessage(m, 1, m) = P.Ok));
+  ASSERT((P.GetInt32(m, 1, n) = P.Ok) & (n = 5));
+
+  (* An offset that is not the start of a field gives a wrong field or none, and does no harm. *)
+  Parsed("0a030b0c12 7a0461626364", m);
+  FOR n := -2 TO 13 DO at := n; IF P.NextField(m, at, number, x) THEN ASSERT((at > n) & (at <= 11)) END END;
+  at := 11; ASSERT(~P.NextField(m, at, number, x) & (at = 11))
+END Typed;
+
+(* ---- Building ---- *)
+
+PROCEDURE Real(bits: INTEGER): REAL;
+RETURN SYSTEM.VAL(REAL, U.FromWord(bits))
+END Real;
+
+PROCEDURE Building;
+VAR b: P.Builder; message, old: BYTES; m, field: P.Message; at, i, number: INTEGER; ints, many: P.Ints; words: P.Words; reals: P.Reals; bools: P.Bools;
+
+  PROCEDURE Refused(status: INTEGER);
+  BEGIN
+    message := old; ASSERT((P.Finish(b, message) = status) & (message = old));
+    P.PutInt32(b, 1, 1); ASSERT((P.Finish(b, message) = P.Ok) & (message = X("0801")))       (* ready again *)
+  END Refused;
+
+  PROCEDURE Built(hex: STRING);
+  BEGIN ASSERT(P.Finish(b, message) = P.Ok); ASSERT(message = X(hex))
+  END Built;
+
+BEGIN
+  old := X("77");
+  (* From the encoding guide: field 1 is 150, and field 2 is the string "testing". *)
+  P.PutInt32(b, 1, 150); Built("089601"); P.PutString(b, 2, "testing"); Built("120774657374696e67"); Built("");
+
+  (* The nearest float, ties to even. The bits of the REALs are on the left. *)
+  P.PutFloat(b, 1, 0.1); Built("0dcdcccc3d");
+  (* Computed with a program that does not use this library, except the last two, which are NaNs and must stay NaNs. *)
+  P.PutFloat(b, 1, Real(00000000000000000H)); Built("0d00000000");
+  P.PutFloat(b, 1, Real(ORD({63}) + 00H)); Built("0d00000080");
+  P.PutFloat(b, 1, Real(00000000000000001H)); Built("0d00000000");
+  P.PutFloat(b, 1, Real(03690000000000000H)); Built("0d00000000");
+  P.PutFloat(b, 1, Real(03690000000000001H)); Built("0d01000000");
+  P.PutFloat(b, 1, Real(0368FFFFFFFFFFFFFH)); Built("0d00000000");
+  P.PutFloat(b, 1, Real(036A0000000000000H)); Built("0d01000000");
+  P.PutFloat(b, 1, Real(036A8000000000000H)); Built("0d02000000");
+  P.PutFloat(b, 1, Real(036B8000000000000H)); Built("0d03000000");
+  P.PutFloat(b, 1, Real(0380FFFFFC0000000H)); Built("0dffff7f00");
+  P.PutFloat(b, 1, Real(0380FFFFFE0000000H)); Built("0d00008000");
+  P.PutFloat(b, 1, Real(0380FFFFFDFFFFFFFH)); Built("0dffff7f00");
+  P.PutFloat(b, 1, Real(03810000000000000H)); Built("0d00008000");
+  P.PutFloat(b, 1, Real(03FF0000010000000H)); Built("0d0000803f");
+  P.PutFloat(b, 1, Real(03FF0000010000001H)); Built("0d0100803f");
+  P.PutFloat(b, 1, Real(03FF0000030000000H)); Built("0d0200803f");
+  P.PutFloat(b, 1, Real(03FFFFFFFFFFFFFFFH)); Built("0d00000040");
+  P.PutFloat(b, 1, Real(ORD({63}) + 03FF0000030000000H)); Built("0d020080bf");
+  P.PutFloat(b, 1, Real(047EFFFFFE0000000H)); Built("0dffff7f7f");
+  P.PutFloat(b, 1, Real(047EFFFFFEFFFFFFFH)); Built("0dffff7f7f");
+  P.PutFloat(b, 1, Real(047EFFFFFF0000000H)); Refused(P.Overflow);
+  P.PutFloat(b, 1, Real(ORD({63}) + 047EFFFFFF0000000H)); Refused(P.Overflow);
+  P.PutFloat(b, 1, Real(07FEFFFFFFFFFFFFFH)); Refused(P.Overflow);
+  P.PutFloat(b, 1, Real(07FF0000000000000H)); Built("0d0000807f");
+  P.PutFloat(b, 1, Real(ORD({63}) + 07FF0000000000000H)); Built("0d000080ff");
+  P.PutFloat(b, 1, Real(07FF8000000000000H)); Built("0d0000c07f");
+  P.PutFloat(b, 1, Real(07FF0000000000001H)); Built("0d0000c07f");
+  P.PutFloat(b, 1, Real(ORD({63}) + 07FF0000020000000H)); Built("0d010080ff");
+  P.AddInt(ints, 1); P.AddInt(ints, -1); P.AddInt(ints, 300);
+  P.PutInt32s(b, 1, ints); Built("0a0d 01 ffffffffffffffffff01 ac02"); P.PutSInt32s(b, 1, ints); Built("0a04 02 01 d804");
+  P.PutUInt32s(b, 1, ints); Refused(P.Overflow); P.PutInt32s(b, 1, many); Built(""); P.PutInt32s(b, 0, many); Refused(P.InvalidRange);
+  P.AddWord(words, U.FromWord(-1)); P.PutUInt64s(b, 1, words); Built("0a0a ffffffffffffffffff01"); P.PutFixed64s(b, 1, words); Built("0a08 ffffffffffffffff");
+  P.AddReal(reals, 1.0); P.PutFloats(b, 1, reals); Built("0a04 0000803f"); P.AddReal(reals, 1.0E300); P.PutFloats(b, 1, reals); Refused(P.Overflow);
+  P.AddBool(bools, TRUE); P.AddBool(bools, FALSE); P.PutBools(b, 1, bools); Built("0a02 0100");
+
+  P.PutUInt64FromInt(b, 1, 5); P.PutFixed64FromInt(b, 2, 5); Built("0805 110500000000000000");
+  P.PutUInt64FromInt(b, 1, -1); Refused(P.Overflow); P.PutFixed64FromInt(b, 1, -1); Refused(P.Overflow);
+
+  P.PutInt32(b, 0, 1); Refused(P.InvalidRange); P.PutInt32(b, P.MaxNumber + 1, 1); Refused(P.InvalidRange);
+  P.PutInt32(b, 1, 2147483648); P.PutInt32(b, 0, 1); P.EndMessage(b); Refused(P.Overflow);              (* the first failure counts *)
+  P.PutString(b, 0, "a"); Refused(P.InvalidRange); P.BeginMessage(b, 0); Refused(P.InvalidRange); P.BeginMessage(b, 536870912); Refused(P.InvalidRange);
+  P.BeginMessage(b, 1); Refused(P.InvalidState); P.EndMessage(b); Refused(P.InvalidState);
+  P.BeginMessage(b, 1); P.PutInt32(b, 1, 5); P.Reset(b); Built("");
+  P.BeginMessage(b, 3); P.PutInt32(b, 1, 150); P.BeginMessage(b, 4); P.EndMessage(b); P.EndMessage(b); P.PutBool(b, 5, TRUE); Built("1a05 089601 2200 2801");
+
+  FOR i := 1 TO P.MaxDepth DO P.BeginMessage(b, 1) END; FOR i := 1 TO P.MaxDepth DO P.EndMessage(b) END; ASSERT(P.Finish(b, message) = P.Ok);
+  FOR i := 0 TO P.MaxDepth DO P.BeginMessage(b, 1) END; Refused(P.TooDeep);
+
+  (* Change one field, and keep the others as they are, unknown ones too, in whatever form they have. *)
+  Parsed("088100 9b06 0801 9c06 1200 0802", m); P.PutInt32(b, 1, 9);
+  WHILE P.NextField(m, at, number, field) DO IF number # 1 THEN P.PutFields(b, field) END END;
+  P.PutMessage(b, 3, m); Built("0809 9b0608019c06 1200 1a0d 088100 9b0608019c06 1200 0802");
+
+  (* More elements than fit into the pieces inside the library. *)
+  many := ints; FOR i := 4 TO 3000 DO P.AddInt(many, i * 7919 - 1000000) END; ASSERT((P.Count(many) = 3000) & (P.Count(ints) = 3));
+  P.PutInt64s(b, 1, many); P.PutSFixed64s(b, 2, many); P.PutInt64s(b, 1, many); ASSERT(P.Finish(b, message) = P.Ok);
+  ASSERT((P.Parse(message, m, at) = P.Ok) & (P.GetInt64s(m, 1, ints) = P.Ok) & (P.Count(ints) = 6000));
+  FOR i := 0 TO 5999 DO ASSERT(P.IntAt(ints, i) = P.IntAt(many, i MOD 3000)) END;
+  ASSERT((P.GetSFixed64s(m, 2, ints) = P.Ok) & (P.Count(ints) = 3000));
+  FOR i := 0 TO 2999 DO ASSERT(P.IntAt(ints, i) = P.IntAt(many, i)) END
+END Building;
+
+PROCEDURE Large;
+VAR b: P.Builder; message: BYTES; m, x: P.Message; at, i, n: INTEGER; text, back: STRING; texts: P.Strings; ms: P.Messages; ints: P.Ints;
+BEGIN
+  FOR i := 0 TO 5 DO ASSERT(Text.Repeat(Text.FromInt(i) + "é€🐸", 3000, back)); text := text + back; back := "" END;
+  P.PutString(b, 1, text); P.PutInt32(b, 2, 5); P.PutString(b, 1, "x"); P.PutString(b, 1, text); ASSERT(P.Finish(b, message) = P.Ok);
+  ASSERT(P.Parse(message, m, at) = P.Ok); ASSERT((P.GetString(m, 1, back) = P.Ok) & (back = text)); ASSERT((P.GetInt32(m, 2, n) = P.Ok) & (n = 5));
+  ASSERT((P.GetStrings(m, 1, texts) = P.Ok) & (P.Count(texts) = 3) & (P.StringAt(texts, 0) = text) & (P.StringAt(texts, 1) = "x"));
+
+  FOR i := 0 TO 19999 DO P.PutInt32(b, 1, i); P.BeginMessage(b, 2); P.PutInt32(b, 1, i); P.EndMessage(b) END; ASSERT(P.Finish(b, message) = P.Ok);
+  ASSERT((P.Parse(message, m, at) = P.Ok) & (P.GetInt32s(m, 1, ints) = P.Ok) & (P.GetMessages(m, 2, ms) = P.Ok) & (P.Count(ms) = 20000));
+  FOR i := 0 TO 19999 DO P.MessageAt(ms, i, x); ASSERT((P.IntAt(ints, i) = i) & (P.GetInt32(x, 1, n) = P.Ok) & (n = i)) END;
+  ASSERT((P.GetMessage(m, 2, x) = P.Ok) & (P.GetInt32s(x, 1, ints) = P.Ok) & (P.Count(ints) = 20000) & (P.IntAt(ints, 19999) = 19999))
+END Large;
+
+(* ---- Several messages, and limits ---- *)
+
+PROCEDURE Cut(data: BYTES; count: INTEGER): BYTES;
+VAR s: Show.Sink; i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO Show.Put(s, data[i]) END
+RETURN Show.All(s)
+END Cut;
+
+PROCEDURE Streams;
+VAR data: BYTES; m: P.Message; at, errorAt, n, i: INTEGER; limits: P.Limits; b: P.Builder; message: BYTES;
+BEGIN
+  data := P.Delimited(X("0801")) + P.Delimited(X("")) + P.Delimited(X("0803")) + X("8200 0804"); ASSERT(data = X("020801 00 020803 8200 0804"));
+  ASSERT((P.Next(data, at, m, errorAt) = P.Ok) & (at = 3) & (errorAt = -1) & (P.GetInt32(m, 1, n) = P.Ok) & (n = 1));
+  ASSERT((P.Next(data, at, m, errorAt) = P.Ok) & (at = 4) & (LEN(P.Encoded(m)) = 0));
+  ASSERT((P.Next(data, at, m, errorAt) = P.Ok) & (at = 7) & (P.GetInt32(m, 1, n) = P.Ok) & (n = 3));
+  ASSERT((P.Next(data, at, m, errorAt) = P.Ok) & (at = 11) & (P.GetInt32(m, 1, n) = P.Ok) & (n = 4));
+  ASSERT((P.Next(data, at, m, errorAt) = P.Done) & (at = 11) & (errorAt = -1));
+  at := 12; ASSERT((P.Next(data, at, m, errorAt) = P.InvalidRange) & (at = 12) & (errorAt = -1));
+  at := -1; ASSERT((P.Next(data, at, m, errorAt) = P.InvalidRange) & (P.GetInt32(m, 1, n) = P.Ok) & (n = 4));
+
+  (* Every unfinished tail is Truncated and stays where it is. Offsets count from the start of all data. *)
+  data := X("020805 8800") + X("0805 7a04 61626364"); n := LEN(data);
+  FOR i := 4 TO n - 1 DO
+    at := 3; ASSERT((P.Next(Cut(data, i), at, m, errorAt) = P.Truncated) & (at = 3) & (errorAt = i))
+  END;
+  at := 3; ASSERT((P.Next(data, at, m, errorAt) = P.Ok) & (at = n));
+  (* A message that ends too early inside its length is not unfinished but wrong. *)
+  data := X("020805 03 0805 08 0805"); at := 3; ASSERT((P.Next(data, at, m, errorAt) = P.Corrupt) & (at = 3) & (errorAt = 6));
+  data := X("020805 03 7a02 61 6162"); ASSERT((P.Next(data, at, m, errorAt) = P.Corrupt) & (at = 3) & (errorAt = 4));
+
+  P.Defaults(limits); limits.size := 4; data := X("04 08050805 05"); at := 0;
+  ASSERT(P.NextWithin(data, limits, at, m, errorAt) = P.Ok); ASSERT((P.NextWithin(data, limits, at, m, errorAt) = P.TooLarge) & (at = 5) & (errorAt = 5));
+  data := X("08050805"); ASSERT(P.ParseWithin(data, limits, m, errorAt) = P.Ok); limits.size := 3;
+  ASSERT((P.ParseWithin(data, limits, m, errorAt) = P.TooLarge) & (errorAt = 2)); limits.size := P.MaxSize + 1;
+  ASSERT((P.ParseWithin(data, limits, m, errorAt) = P.InvalidRange) & (errorAt = -1)); at := 0;
+  ASSERT((P.NextWithin(data, limits, at, m, errorAt) = P.InvalidRange) & (errorAt = -1)); limits.size := 100;
+
+  (* The depth counts messages and groups together, over all levels. *)
+  data := X("0a04 0a02 0b0c"); limits.depth := 3;
+  ASSERT((P.ParseWithin(data, limits, m, errorAt) = P.Ok) & (P.GetMessage(m, 1, m) = P.Ok) & (P.GetMessage(m, 1, m) = P.Ok) & P.Has(m, 1));
+  limits.depth := 2; ASSERT((P.ParseWithin(data, limits, m, errorAt) = P.Ok) & (P.GetMessage(m, 1, m) = P.Ok) & (P.GetMessage(m, 1, m) = P.TooDeep));
+  limits.depth := 1; ASSERT((P.ParseWithin(data, limits, m, errorAt) = P.Ok) & (P.GetMessage(m, 1, m) = P.Ok) & (P.GetMessage(m, 1, m) = P.TooDeep));
+  limits.depth := 0; ASSERT((P.ParseWithin(data, limits, m, errorAt) = P.Ok) & (P.GetMessage(m, 1, m) = P.TooDeep));
+  P.PutBytes(b, 1, X("0b0c")); ASSERT(P.Finish(b, message) = P.Ok);
+  ASSERT((P.ParseWithin(X("0b0c"), limits, m, errorAt) = P.TooDeep) & (errorAt = 0) & (P.Encoded(m) = data))
+END Streams;
+
+(* ---- Where a mistake was ---- *)
+
+PROCEDURE Blame;
+VAR b, fresh: P.Builder; message: BYTES; many: P.Ints; i: INTEGER; path: STRING;
+
+  PROCEDURE At(status: INTEGER; field: STRING);
+  BEGIN ASSERT(P.Finish(b, message) = status); ASSERT(P.FailedField(b) = field)
+  END At;
+
+BEGIN
+  ASSERT(P.FailedField(fresh) = "");
+  P.PutInt32(b, 7, 2147483648); P.PutInt32(b, 8, 2147483648); At(P.Overflow, "7");
+  P.PutInt32(b, 1, 1); At(P.Ok, "");                                                       (* nothing old is left *)
+  P.BeginMessage(b, 3); P.EndMessage(b); P.BeginMessage(b, 4); P.PutBool(b, 1, TRUE); P.BeginMessage(b, 5); P.PutUInt32(b, 2, -1); P.EndMessage(b); P.EndMessage(b);
+  At(P.Overflow, "4.5.2");
+  P.EndMessage(b); At(P.InvalidState, "");
+  P.BeginMessage(b, 4); P.BeginMessage(b, 5); At(P.InvalidState, "4.5");
+  P.PutString(b, 0, "a"); At(P.InvalidRange, "0"); P.BeginMessage(b, 6); P.BeginMessage(b, -1); At(P.InvalidRange, "6.-1");
+  P.AddInt(many, 1); P.AddInt(many, -1); P.PutFixed32s(b, 9, many); At(P.Overflow, "9"); P.PutFixed32s(b, 0, many); At(P.InvalidRange, "0");
+  P.PutUInt64FromInt(b, 10, -1); At(P.Overflow, "10"); P.PutFixed64FromInt(b, 11, -1); At(P.Overflow, "11"); P.PutFloat(b, 12, 1.0E39); At(P.Overflow, "12");
+  P.PutInt32(b, 0, 1); ASSERT(P.FailedField(b) = "0"); P.Reset(b); ASSERT(P.FailedField(b) = "");
+  FOR i := 0 TO P.MaxDepth DO P.BeginMessage(b, 1); path := path + "1"; IF i < P.MaxDepth THEN path := path + "." END END; At(P.TooDeep, path)
+END Blame;
+
+(* ---- Damaged and odd input ---- *)
+
+PROCEDURE Odd;
+VAR whole: BYTES; m, x, old: P.Message; map: P.Messages; at, i, n, status: INTEGER; s: STRING; word: UINT64; truth: BOOLEAN; ends: ARRAY 64 OF BOOLEAN;
+
+  PROCEDURE Bad(hex: STRING; status, where: INTEGER);
+  VAR at: INTEGER;
+  BEGIN ASSERT(P.Parse(X(hex), m, at) = status); ASSERT(at = where); ASSERT(P.Encoded(m) = P.Encoded(old))
+  END Bad;
+
+  PROCEDURE Int(hex: STRING; want: INTEGER);
+  VAR n: INTEGER;
+  BEGIN Parsed(hex, x); ASSERT(P.GetInt32(x, 1, n) = P.Ok); ASSERT(n = want)
+  END Int;
+
+BEGIN
+  Parsed("0807", old); m := old;
+
+  (* Every message is right when it is cut between two fields, and Truncated at any other place. *)
+  whole := X("089601 120774657374696e67 1a03 089601 220201ac 0b 1005 0c 2d00000000 310000000000000000 3a00");
+  FOR i := 0 TO 63 DO ends[i] := (i = 0) OR (i = 3) OR (i = 12) OR (i = 17) OR (i = 21) OR (i = 25) OR (i = 30) OR (i = 39) OR (i = 41) END;
+  ASSERT(LEN(whole) = 41);
+  FOR i := 0 TO 41 DO
+    x := old; status := P.Parse(Cut(whole, i), x, at);
+    IF ends[i] THEN ASSERT((status = P.Ok) & (at = -1) & (LEN(P.Encoded(x)) = i))
+    ELSE ASSERT((status = P.Truncated) & (at = i) & (P.Encoded(x) = P.Encoded(old)))
+    END
+  END;
+
+  (* Varints: ten bytes at most, 64 bits at most, and longer forms than needed. *)
+  Int("08 ffffffffffffffffff01", -1); Int("08 ffffffff0f", -1); Int("08 8780808000", 7); Int("08 87808080808080808000", 7);
+  Int("08 80808080f8ffffffff01", -2147483648); Int("08 8080808010", 0); Int("08 8580808010", 5);
+  Bad("08 ffffffffffffffffff02", P.Corrupt, 0); Bad("08 8080808080808080808000", P.Corrupt, 0); Bad("0801 08 ffffffffffffffffffff", P.Corrupt, 2);
+  Parsed("08 feffffffffffffffff01", x); ASSERT((P.GetSInt64(x, 1, n) = P.Ok) & (n = 9223372036854775807));
+  Parsed("08 ffffffffffffffffff01", x); ASSERT((P.GetSInt64(x, 1, n) = P.Ok) & (n = -9223372036854775807 - 1));
+  ASSERT((P.GetUInt64(x, 1, word) = P.Ok) & (word = U.FromWord(-1))); n := 5; ASSERT((P.GetUInt64AsInt(x, 1, n) = P.Overflow) & (n = 5));
+  ASSERT((P.GetUInt32(x, 1, n) = P.Ok) & (n = 4294967295)); ASSERT((P.GetSInt32(x, 1, n) = P.Ok) & (n = -2147483648));
+  Parsed("08 80808080808080808001", x); ASSERT((P.GetBool(x, 1, truth) = P.Ok) & truth); ASSERT((P.GetInt32(x, 1, n) = P.Ok) & (n = 0));
+
+  (* Field numbers 0, 536870911, and beyond. *)
+  Bad("00 00", P.Corrupt, 0); Bad("0801 02 00", P.Corrupt, 2); Bad("8080808010 00", P.Corrupt, 0); Bad("80808080808080808001 00", P.Corrupt, 0);
+  Parsed("f8ffffff0f 05", x); ASSERT((P.GetInt32(x, P.MaxNumber, n) = P.Ok) & (n = 5));
+
+  (* Wire types 6 and 7, and groups that do not match. *)
+  Bad("0e 00", P.Corrupt, 0); Bad("0801 0f 00", P.Corrupt, 2); Bad("0c", P.Corrupt, 0); Bad("0b 14", P.Corrupt, 1); Bad("0b 13 0c 14", P.Corrupt, 2);
+
+  (* Lengths beyond the data, the limit, 2 GiB and 63 bits. *)
+  Bad("0a 05 61626364", P.Truncated, 6); Bad("0a ffffff07", P.TooLarge, 0) ; Bad("0a ffffffff07", P.TooLarge, 0);
+  Bad("0a 8080808008", P.Corrupt, 0); Bad("0a ffffffffffffffff7f", P.Corrupt, 0); Bad("0a ffffffffffffffffff01", P.Corrupt, 0);
+  Parsed("0a03 1205 61 1801", x); ASSERT((P.GetMessage(x, 1, m) = P.Corrupt) & (P.Encoded(m) = P.Encoded(old)));          (* longer than its parent *)
+  Parsed("0a05 0affffff07 1801", x); ASSERT((P.GetMessage(x, 1, m) = P.Corrupt) & (P.GetMessages(x, 1, map) = P.Corrupt));
+
+  (* Groups inside each other without end. *)
+  whole := X("0b0b0b0b0b0b0b0b"); FOR i := 1 TO 14 DO whole := whole + whole END;
+  ASSERT((P.Parse(whole, m, at) = P.TooDeep) & (at = 100) & (P.Encoded(m) = P.Encoded(old)));
+
+  (* Entries of a map without a key, without a value, without either, with the value first, and with more fields. *)
+  Parsed("0a020a00 0a030a0161 0a021007 0a00 0a051009 0a0162 0a071801 0a0163 1005", x); ASSERT((P.GetMessages(x, 1, map) = P.Ok) & (P.Count(map) = 6));
+  n := 9; ASSERT((P.GetEntry(map, "a", m) = P.Ok) & ~P.Has(m, P.Value) & (P.GetInt32(m, P.Value, n) = P.Ok) & (n = 0));
+  ASSERT((P.GetEntry(map, "", m) = P.Ok) & (LEN(P.Encoded(m)) = 0)); ASSERT((P.GetEntry(map, "b", m) = P.Ok) & (P.GetInt32(m, P.Value, n) = P.Ok) & (n = 9));
+  ASSERT((P.GetEntry(map, "c", m) = P.Ok) & (P.GetInt32(m, P.Value, n) = P.Ok) & (n = 5));
+
+  (* Present with the default value is not the same as absent. *)
+  Parsed("0800 1200", x); n := 9; s := "old"; ASSERT(P.Has(x, 1) & P.Has(x, 2) & ~P.Has(x, 3)); ASSERT((P.GetInt32(x, 1, n) = P.Ok) & (n = 0)); ASSERT((P.GetString(x, 2, s) = P.Ok) & (s = ""));
+
+  (* Text that UTF-8 does not allow: a surrogate, a longer form, beyond U+10FFFF, and cut. *)
+  s := "old"; Parsed("0a03eda080", x); ASSERT(P.GetString(x, 1, s) = P.InvalidUTF8); Parsed("0a02c080", x); ASSERT(P.GetString(x, 1, s) = P.InvalidUTF8);
+  Parsed("0a04f4908080", x); ASSERT(P.GetString(x, 1, s) = P.InvalidUTF8); Parsed("0a02e282", x); ASSERT((P.GetString(x, 1, s) = P.InvalidUTF8) & (s = "old"));
+  Parsed("0a0100", x); ASSERT((P.GetString(x, 1, s) = P.Ok) & (LEN(s) = 1) & (s[0] = CHR(0)))
+END Odd;
+
+(* Each Put call for a type of 32 bits refuses what the type cannot hold, alone and in a list. *)
+PROCEDURE Ranges;
+VAR b: P.Builder; message: BYTES; type: INTEGER;
+
+  PROCEDURE Put(type, x: INTEGER): INTEGER;
+  VAR list: P.Ints;
+  BEGIN
+    P.AddInt(list, 1); P.AddInt(list, x);
+    CASE type OF
+      0: P.PutInt32(b, 1, x) | 1: P.PutEnum(b, 1, x) | 2: P.PutSInt32(b, 1, x) | 3: P.PutSFixed32(b, 1, x)
+    | 4: P.PutInt32s(b, 1, list) | 5: P.PutEnums(b, 1, list) | 6: P.PutSInt32s(b, 1, list) | 7: P.PutSFixed32s(b, 1, list)
+    | 8: P.PutUInt32(b, 1, x) | 9: P.PutFixed32(b, 1, x) | 10: P.PutUInt32s(b, 1, list) | 11: P.PutFixed32s(b, 1, list)
+    END
+  RETURN P.Finish(b, message)
+  END Put;
+
+  PROCEDURE Ends(type, least, largest: INTEGER);
+  BEGIN
+    ASSERT((Put(type, least) = P.Ok) & (Put(type, largest) = P.Ok));
+    ASSERT((Put(type, least - 1) = P.Overflow) & (Put(type, largest + 1) = P.Overflow))
+  END Ends;
+
+BEGIN
+  FOR type := 0 TO 7 DO Ends(type, -2147483648, 2147483647) END; FOR type := 8 TO 11 DO Ends(type, 0, 4294967295) END
+END Ranges;
+
+(* BeginMessage counts the messages, but what is put as bytes can be deeper than any reader here goes. *)
+PROCEDURE Deep;
+VAR b: P.Builder; whole, deeper: BYTES; m: P.Message; limits: P.Limits; i, at: INTEGER;
+
+  (* The status of the first GetMessage that fails, and in i how many did not. *)
+  PROCEDURE Down(message: BYTES): INTEGER;
+  VAR status: INTEGER;
+  BEGIN
+    ASSERT(P.ParseWithin(message, limits, m, at) = P.Ok); i := -1;
+    REPEAT status := P.GetMessage(m, 1, m); INC(i) UNTIL status # P.Ok
+  RETURN status
+  END Down;
+
+BEGIN
+  P.Defaults(limits); limits.depth := P.MaxDepth;
+  FOR i := 1 TO P.MaxDepth DO P.BeginMessage(b, 1) END; FOR i := 1 TO P.MaxDepth DO P.EndMessage(b) END; ASSERT(P.Finish(b, whole) = P.Ok);
+  ASSERT((Down(whole) = P.Missing) & (i = P.MaxDepth)); ASSERT(P.ParseWithin(whole, limits, m, at) = P.Ok);
+  P.PutMessage(b, 1, m); ASSERT(P.Finish(b, deeper) = P.Ok); ASSERT((Down(deeper) = P.TooDeep) & (i = P.MaxDepth));
+  P.PutBytes(b, 1, whole); ASSERT(P.Finish(b, deeper) = P.Ok); ASSERT((Down(deeper) = P.TooDeep) & (i = P.MaxDepth));
+  ASSERT(P.ParseWithin(whole, limits, m, at) = P.Ok);
+  P.BeginMessage(b, 1); P.PutFields(b, m); P.EndMessage(b); ASSERT(P.Finish(b, deeper) = P.Ok); ASSERT((Down(deeper) = P.TooDeep) & (i = P.MaxDepth))
+END Deep;
+
+(* What is left alone by a call that fails, and the limits that go with a list. *)
+PROCEDURE Kept;
+VAR m, entry, x: P.Message; map: P.Messages; limits: P.Limits; at, errorAt: INTEGER; data: BYTES;
+BEGIN
+  Parsed("0807", entry); Parsed("0a050a0161 1001 0a020801", m); ASSERT(P.GetMessages(m, 1, map) = P.Ok);       (* the second key is no string *)
+  ASSERT(P.GetEntry(map, "a", entry) = P.WrongType); ASSERT(P.Encoded(entry) = X("0807"));
+  Parsed("0a050a0161 1001 0a030a01ff", m); ASSERT(P.GetMessages(m, 1, map) = P.Ok);
+  ASSERT(P.GetEntry(map, "a", entry) = P.InvalidUTF8); ASSERT(P.Encoded(entry) = X("0807"));
+  Parsed("0a050a0161 1001", m); ASSERT((P.GetMessages(m, 1, map) = P.Ok) & (P.GetEntry(map, "b", entry) = P.Missing)); ASSERT(P.Encoded(entry) = X("0807"));
+
+  P.Defaults(limits); limits.depth := 2; ASSERT(P.ParseWithin(X("0a06 0a04 0a02 0a00"), limits, m, at) = P.Ok);
+  ASSERT((P.GetMessages(m, 1, map) = P.Ok) & (P.Count(map) = 1)); P.MessageAt(map, 0, x); ASSERT(P.GetMessage(x, 1, x) = P.Ok);
+  ASSERT(P.GetMessage(x, 1, x) = P.TooDeep);                                               (* the limits of the caller, not the defaults *)
+
+  data := X("020801"); at := 4; errorAt := 99; ASSERT(P.Next(data, at, m, errorAt) = P.InvalidRange); ASSERT((at = 4) & (errorAt = -1));
+  at := -1; errorAt := 99; ASSERT(P.NextWithin(data, limits, at, m, errorAt) = P.InvalidRange); ASSERT((at = -1) & (errorAt = -1));
+  limits.depth := -1; at := 0; errorAt := 99; ASSERT(P.NextWithin(data, limits, at, m, errorAt) = P.InvalidRange); ASSERT((at = 0) & (errorAt = -1));
+  errorAt := 99; ASSERT(P.ParseWithin(data, limits, m, errorAt) = P.InvalidRange); ASSERT(errorAt = -1)
+END Kept;
+
+PROCEDURE Sentences;
+
+  PROCEDURE Says(status: INTEGER; sentence: STRING);
+  BEGIN ASSERT(P.Describe(status) = sentence)
+  END Says;
+
+BEGIN
+  Says(P.Ok, "The operation succeeded."); Says(P.Done, "There are no more messages."); Says(R.NeedInput, "The reader needs more input.");
+  Says(P.InvalidRange, "An argument is outside its allowed range."); Says(P.InvalidState, "The calls that write a message do not fit together.");
+  Says(W.NoSpace, "The output array is too small."); Says(P.Truncated, "The message ends too early."); Says(P.Corrupt, "The data is not a protobuf message.");
+  Says(P.InvalidUTF8, "A string in the message is not valid UTF-8."); Says(P.TooDeep, "The message has too many messages inside each other.");
+  Says(P.TooLarge, "The message is too large."); Says(P.Missing, "There is no such message or entry."); Says(P.WrongType, "The field has another type.");
+  Says(P.Overflow, "The number does not fit the requested type."); Says(-1, "Unknown protobuf status."); Says(14, "Unknown protobuf status.")
+END Sentences;
+
+PROCEDURE main(): INTEGER;
+BEGIN Typed; Building; Large; Streams; AllCases; Absent; Blame; Odd; Ranges; Deep; Kept; Sentences
+RETURN 0 END main;
+END Main.

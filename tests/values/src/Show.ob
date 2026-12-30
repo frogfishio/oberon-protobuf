@@ -1,0 +1,183 @@
+MODULE Show;
+(* The test message T of tests/differential/src/Codec.ob, read with the typed calls and built again. Shared by
+   tests/values and tests/differential, which have the same copy of this file. *)
+IMPORT SYSTEM, P := Protobuf, Text, U := Bits.U64, Managed := Bytes.Managed;
+
+TYPE
+  Sink* = RECORD done: BYTES; block: ARRAY 4096 OF BYTE; used: INTEGER END;
+
+PROCEDURE Take(VAR value: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := value; value := empty
+RETURN result
+END Take;
+
+PROCEDURE Put*(VAR s: Sink; b: INTEGER);
+BEGIN
+  IF s.used = LEN(s.block) THEN s.done := Take(s.done) + BYTES(s.block); s.used := 0 END;
+  s.block[s.used] := b; INC(s.used)
+END Put;
+
+(* Everything that was put, and then s is empty. *)
+PROCEDURE All*(VAR s: Sink): BYTES;
+VAR tail: BYTES;
+BEGIN ASSERT(Managed.Freeze(s.block, s.used, tail) = Managed.Ok); s.used := 0
+RETURN Take(s.done) + tail
+END All;
+
+PROCEDURE Digits(VAR s: Sink; x, count: INTEGER);
+VAR d, i: INTEGER;
+BEGIN
+  FOR i := count - 1 TO 0 BY -1 DO d := ASR(x, 4 * i) MOD 16; IF d < 10 THEN Put(s, 48 + d) ELSE Put(s, 87 + d) END END
+END Digits;
+
+PROCEDURE Hex(VAR s: Sink; x: INTEGER);
+VAR n: INTEGER;
+BEGIN n := 1; WHILE (n < 16) & (ASR(x, 4 * n - 1) DIV 2 # 0) DO INC(n) END; Digits(s, x, n)
+END Hex;
+
+PROCEDURE Contents(VAR s: Sink; data: BYTES);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(data) - 1 DO Digits(s, data[i], 2) END; Put(s, ORD("."))
+END Contents;
+
+PROCEDURE Decimal(VAR s: Sink; x: INTEGER);
+BEGIN IF x > 9 THEN Decimal(s, x DIV 10) END; Put(s, 48 + x MOD 10)
+END Decimal;
+
+PROCEDURE Bits*(x: REAL): INTEGER;
+RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x))
+END Bits;
+
+PROCEDURE Known(number: INTEGER): BOOLEAN;
+RETURN (number >= 1) & (number <= 17) OR (number >= 21) & (number <= 37)
+END Known;
+
+PROCEDURE Clear(VAR a: P.Ints; VAR b: P.Words; VAR c: P.Reals; VAR d: P.Bools);
+VAR a0: P.Ints; b0: P.Words; c0: P.Reals; d0: P.Bools;
+BEGIN a := a0; b := b0; c := c0; d := d0
+END Clear;
+
+(* Show m as Dump in Codec.ob does, and put its fields into b as Encode there does. *)
+PROCEDURE Message*(VAR s: Sink; VAR b: P.Builder; m: P.Message);
+VAR status, n, i, x, at: INTEGER; word: UINT64; truth: BOOLEAN; real: REAL; text: STRING; data, all: BYTES; one: P.Message;
+    ints: P.Ints; words: P.Words; reals: P.Reals; bools: P.Bools; texts: P.Strings; datas: P.ByteStrings; ms: P.Messages; more: Sink;
+
+  (* The start of a singular field. TRUE if it has a value. *)
+  PROCEDURE One(): BOOLEAN;
+  VAR there: BOOLEAN;
+  BEGIN
+    there := P.Has(m, n); IF ~there THEN IF n = 17 THEN ASSERT(status = P.Missing) ELSE ASSERT(status = P.Ok) END END;
+    IF there THEN
+      Decimal(s, n); IF status = P.Ok THEN Put(s, ORD("=")) ELSE Put(s, ORD("!")); Decimal(s, status); Put(s, ORD(";")) END
+    END
+  RETURN there & (status = P.Ok)
+  END One;
+
+  PROCEDURE Many(l: P.List): INTEGER;
+  VAR count: INTEGER;
+  BEGIN
+    IF status # P.Ok THEN Decimal(s, n); Put(s, ORD("!")); Decimal(s, status); Put(s, ORD(";")); ASSERT(P.Count(l) = 0)
+    ELSE count := P.Count(l); IF count > 0 THEN Decimal(s, n); Put(s, ORD("[")) END
+    END
+  RETURN count
+  END Many;
+
+  PROCEDURE Close;
+  BEGIN IF (status = P.Ok) & (i > 0) THEN Put(s, ORD("]")); Put(s, ORD(";")) END
+  END Close;
+
+BEGIN
+  FOR n := 1 TO 37 DO
+    i := 0;
+    CASE n OF
+      1: status := P.GetInt32(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutInt32(b, n, x) END
+    | 2: status := P.GetInt64(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutInt64(b, n, x) END
+    | 3: status := P.GetUInt32(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutUInt32(b, n, x) END
+    | 4: status := P.GetUInt64(m, n, word); IF One() THEN Hex(s, U.ToWord(word)); Put(s, ORD(";")); P.PutUInt64(b, n, word) END
+    | 5: status := P.GetSInt32(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutSInt32(b, n, x) END
+    | 6: status := P.GetSInt64(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutSInt64(b, n, x) END
+    | 7: status := P.GetBool(m, n, truth); IF One() THEN Hex(s, ORD(truth)); Put(s, ORD(";")); P.PutBool(b, n, truth) END
+    | 8: status := P.GetEnum(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutEnum(b, n, x) END
+    | 9: status := P.GetFixed32(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutFixed32(b, n, x) END
+    | 10: status := P.GetFixed64(m, n, word); IF One() THEN Hex(s, U.ToWord(word)); Put(s, ORD(";")); P.PutFixed64(b, n, word) END
+    | 11: status := P.GetSFixed32(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutSFixed32(b, n, x) END
+    | 12: status := P.GetSFixed64(m, n, x); IF One() THEN Hex(s, x); Put(s, ORD(";")); P.PutSFixed64(b, n, x) END
+    | 13: status := P.GetFloat(m, n, real); IF One() THEN Hex(s, Bits(real)); Put(s, ORD(";")); P.PutFloat(b, n, real) END
+    | 14: status := P.GetDouble(m, n, real); IF One() THEN Hex(s, Bits(real)); Put(s, ORD(";")); P.PutDouble(b, n, real) END
+    | 15: status := P.GetString(m, n, text); IF One() THEN Contents(s, Text.Encode(text)); Put(s, ORD(";")); P.PutString(b, n, text) END
+    | 16: status := P.GetBytes(m, n, data); IF One() THEN Contents(s, data); Put(s, ORD(";")); P.PutBytes(b, n, data) END
+    | 17:
+        status := P.GetMessage(m, n, one);
+        IF One() THEN Put(s, ORD("{")); P.BeginMessage(b, n); Message(s, b, one); P.EndMessage(b); Put(s, ORD("}")); Put(s, ORD(";")) END
+    | 18 .. 20:
+    | 21:
+        status := P.GetInt32s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutInt32s(b, n, ints) END
+    | 22:
+        status := P.GetInt64s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutInt64s(b, n, ints) END
+    | 23:
+        status := P.GetUInt32s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutUInt32s(b, n, ints) END
+    | 24:
+        status := P.GetUInt64s(m, n, words); at := Many(words);
+        WHILE i < at DO Hex(s, U.ToWord(P.WordAt(words, i))); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutUInt64s(b, n, words) END
+    | 25:
+        status := P.GetSInt32s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutSInt32s(b, n, ints) END
+    | 26:
+        status := P.GetSInt64s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutSInt64s(b, n, ints) END
+    | 27:
+        status := P.GetBools(m, n, bools); at := Many(bools);
+        WHILE i < at DO Hex(s, ORD(P.BoolAt(bools, i))); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutBools(b, n, bools) END
+    | 28:
+        status := P.GetEnums(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutEnums(b, n, ints) END
+    | 29:
+        status := P.GetFixed32s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutFixed32s(b, n, ints) END
+    | 30:
+        status := P.GetFixed64s(m, n, words); at := Many(words);
+        WHILE i < at DO Hex(s, U.ToWord(P.WordAt(words, i))); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutFixed64s(b, n, words) END
+    | 31:
+        status := P.GetSFixed32s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutSFixed32s(b, n, ints) END
+    | 32:
+        status := P.GetSFixed64s(m, n, ints); at := Many(ints);
+        WHILE i < at DO Hex(s, P.IntAt(ints, i)); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutSFixed64s(b, n, ints) END
+    | 33:
+        status := P.GetFloats(m, n, reals); at := Many(reals);
+        WHILE i < at DO Hex(s, Bits(P.RealAt(reals, i))); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutFloats(b, n, reals) END
+    | 34:
+        status := P.GetDoubles(m, n, reals); at := Many(reals);
+        WHILE i < at DO Hex(s, Bits(P.RealAt(reals, i))); Put(s, ORD(",")); INC(i) END; Close; IF status = P.Ok THEN P.PutDoubles(b, n, reals) END
+    | 35:
+        status := P.GetStrings(m, n, texts); at := Many(texts);
+        WHILE i < at DO Contents(s, Text.Encode(P.StringAt(texts, i))); Put(s, ORD(",")); P.PutString(b, n, P.StringAt(texts, i)); INC(i) END; Close
+    | 36:
+        status := P.GetByteStrings(m, n, datas); at := Many(datas);
+        WHILE i < at DO Contents(s, P.BytesAt(datas, i)); Put(s, ORD(",")); P.PutBytes(b, n, P.BytesAt(datas, i)); INC(i) END; Close
+    | 37:
+        status := P.GetMessages(m, n, ms); at := Many(ms);
+        WHILE i < at DO
+          P.MessageAt(ms, i, one); Put(s, ORD("{")); P.BeginMessage(b, n); Message(s, b, one); P.EndMessage(b);
+          Put(s, ORD("}")); Put(s, ORD(",")); INC(i)
+        END;
+        Close
+    END;
+    (* A list that is the target of a failed call must not change. Empty it for the next field. *)
+    Clear(ints, words, reals, bools)
+  END;
+  (* The walk gives every field, unchanged and in order. *)
+  at := 0;
+  WHILE P.NextField(m, at, n, one) DO
+    data := P.Encoded(one); FOR i := 0 TO LEN(data) - 1 DO Put(more, data[i]) END;
+    x := P.WireType(one, n); ASSERT(x >= 0);
+    IF ~Known(n) THEN Put(s, ORD("?")); Decimal(s, n); Put(s, ORD(":")); Decimal(s, x); Put(s, ORD(";")); P.PutFields(b, one) END
+  END;
+  all := All(more); ASSERT((at = LEN(all)) & (all = P.Encoded(m)))
+END Message;
+
+END Show.

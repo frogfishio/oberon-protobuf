@@ -1,0 +1,66 @@
+MODULE Main;
+(* Write two messages into a small array, each with its length in front, and add up numbers of messages
+   that arrive in pieces. Neither needs a heap. In .proto terms:
+
+     message Point { sint32 x = 1; sint32 y = 2; }
+     message Line  { repeated Point points = 1; repeated uint32 widths = 2; } *)
+IMPORT R := Protobuf.Reader, W := Protobuf.Writer, Bytes;
+
+CONST Points = 1; Widths = 2; X = 1; Y = 2;
+
+TYPE Sums = RECORD x, widths, lines: INTEGER END;
+
+PROCEDURE WritePoint(VAR w: W.Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x, y: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := W.Begin(w, dst, used, Points);
+  IF status = W.Ok THEN status := W.WriteSInt32(dst, used, X, x) END;
+  IF status = W.Ok THEN status := W.WriteSInt32(dst, used, Y, y) END;
+  IF status = W.Ok THEN status := W.End(w, dst, used) END
+RETURN status
+END WritePoint;
+
+(* Use the events in the bytes of piece. The reader remembers where the last piece ended. *)
+PROCEDURE Take(VAR r: R.Reader; piece: ARRAY OF BYTE; count: INTEGER; VAR sums: Sums): INTEGER;
+VAR input: Bytes.Range; e: R.Event; status, n: INTEGER;
+BEGIN
+  input.start := 0; input.count := count;
+  status := R.Next(r, piece, input, e);
+  WHILE status = R.Ok DO
+    IF e.kind = R.Length THEN
+      IF e.number = Points THEN status := R.Enter(r)
+      ELSIF e.number = Widths THEN status := R.EnterPacked(r, R.Varint)
+      END
+    ELSIF e.kind = R.EndMessage THEN IF e.number = 0 THEN INC(sums.lines) END
+    ELSIF (e.depth = 1) & (e.number = X) THEN status := R.AsSInt32(e, n); INC(sums.x, n)
+    ELSIF (e.depth = 0) & (e.number = Widths) & (e.kind = R.Varint) THEN
+      status := R.AsUInt32(e, n); INC(sums.widths, n)
+    END;
+    IF status = R.Ok THEN status := R.Next(r, piece, input, e) END
+  END
+RETURN status      (* NeedInput, unless the input is damaged *)
+END Take;
+
+PROCEDURE main(): INTEGER;
+VAR w: W.Writer; r: R.Reader; limits: R.Limits; wire: ARRAY 64 OF BYTE; one: ARRAY 1 OF BYTE; used, i: INTEGER; sums: Sums;
+BEGIN
+  ASSERT(W.BeginDelimited(w, wire, used) = W.Ok);
+    ASSERT(WritePoint(w, wire, used, 100, -5) = W.Ok);
+    ASSERT(WritePoint(w, wire, used, -1, 7) = W.Ok);
+    ASSERT(W.Begin(w, wire, used, Widths) = W.Ok);
+      ASSERT(W.AddUInt32(wire, used, 300) = W.Ok);
+      ASSERT(W.AddUInt32(wire, used, 2) = W.Ok);
+    ASSERT(W.End(w, wire, used) = W.Ok);
+  ASSERT(W.End(w, wire, used) = W.Ok);
+  ASSERT(W.BeginDelimited(w, wire, used) = W.Ok);
+    ASSERT(WritePoint(w, wire, used, 1, 1) = W.Ok);
+  ASSERT(W.End(w, wire, used) = W.Ok);
+  ASSERT(W.Finish(w) = W.Ok);
+
+  R.Defaults(limits); ASSERT(R.ResetDelimited(r, limits) = R.Ok);
+  FOR i := 0 TO used - 1 DO
+    one[0] := wire[i]; ASSERT(Take(r, one, 1, sums) = R.NeedInput)
+  END;
+  ASSERT(R.Finish(r) = R.Ok); ASSERT((sums.x = 100) & (sums.widths = 302) & (sums.lines = 2))
+RETURN 0 END main;
+END Main.

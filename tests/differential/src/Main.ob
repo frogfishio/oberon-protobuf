@@ -1,0 +1,161 @@
+MODULE Main;
+(* Compare the library with the codec of tests/differential on seeded messages in every legal form, and on
+   damaged ones:  differential [SEED [ROUNDS]]
+   differential core | values writes the cases of those tests instead.
+   Each is read with Protobuf.Parse and the typed calls, and in pieces with Protobuf.Reader. Lists of
+   delimited messages are read with Protobuf.Next and in pieces. The status, the offset, the value and
+   the message built again must be those of the codec. *)
+IMPORT Show, Generate, C := Codec, S := Samples, P := Protobuf, R := Protobuf.Reader, Out := IO.Console, Process, Bytes, Managed := Bytes.Managed,
+  U := Bits.U64, Text;
+
+VAR
+  data, line, again, whole: C.Buffer;
+  tally: ARRAY 4, 32 OF INTEGER;
+
+PROCEDURE Hex(VAR s: Show.Sink; x, count: INTEGER);
+VAR d, i: INTEGER;
+BEGIN
+  FOR i := count - 1 TO 0 BY -1 DO
+    d := ASR(x, 4 * i) MOD 16; IF d < 10 THEN Show.Put(s, 48 + d) ELSE Show.Put(s, 87 + d) END
+  END
+END Hex;
+
+PROCEDURE Shortest(VAR s: Show.Sink; x: INTEGER);
+VAR n: INTEGER;
+BEGIN n := 1; WHILE (n < 16) & (ASR(x, 4 * n - 1) DIV 2 # 0) DO INC(n) END; Hex(s, x, n)
+END Shortest;
+
+(* As Event in tests/core/src/Dump.ob, which works without a heap. *)
+PROCEDURE Event(VAR s: Show.Sink; src: ARRAY OF BYTE; e: R.Event);
+VAR i: INTEGER; letters: STRING;
+BEGIN
+  IF e.kind = R.Data THEN
+    IF e.before = 0 THEN Show.Put(s, ORD("=")) END;
+    FOR i := e.part.start TO e.part.start + e.part.count - 1 DO Hex(s, src[i], 2) END;
+    IF e.last THEN Show.Put(s, ORD(".")) END
+  ELSE
+    letters := "vgl()f {}]"; Show.Put(s, ORD(letters[e.kind]));
+    Shortest(s, e.number); Show.Put(s, ORD(",")); Shortest(s, e.offset); Show.Put(s, ORD(",")); Shortest(s, e.depth);
+    IF (e.kind = R.Length) OR (e.kind = R.StartMessage) THEN Show.Put(s, ORD(",")); Shortest(s, e.size)
+    ELSIF (e.kind = R.Varint) OR (e.kind = R.Fixed32) OR (e.kind = R.Fixed64) THEN
+      Show.Put(s, ORD(",")); Shortest(s, U.ToWord(e.word))
+    END
+  END
+END Event;
+
+(* ---- what must be ---- *)
+
+PROCEDURE Same(got: BYTES; want: C.Buffer): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF LEN(got) = want.n THEN WHILE (i < want.n) & (got[i] = want.at[i]) DO INC(i) END END
+RETURN (LEN(got) = want.n) & (i = want.n)
+END Same;
+
+PROCEDURE Check(way, status, at, wantStatus, wantAt: INTEGER; got: BYTES);
+VAR ok: BOOLEAN; i, count: INTEGER; bytes: STRING;
+BEGIN
+  ok := (status = wantStatus) & (at = wantAt) & Same(got, line);
+  IF ~ok THEN
+    bytes := ""; count := data.n; IF count > 2000 THEN count := 2000 END;
+    FOR i := 0 TO count - 1 DO bytes := bytes + Text.FromInt(data.at[i]) + " " END;
+    ASSERT(Out.PrintLine("way " + Text.FromInt(way) + ", bytes " + bytes + ": status " + Text.FromInt(status) + " at " + Text.FromInt(at)
+      + ", expected " + Text.FromInt(wantStatus) + " at " + Text.FromInt(wantAt)) = 0)
+  END;
+  ASSERT(ok); INC(tally[way, status])
+END Check;
+
+(* ---- what the library says ---- *)
+
+PROCEDURE Values(all: BYTES; delimited: BOOLEAN);
+VAR s, built: Show.Sink; m: P.Message; b: P.Builder; message: BYTES; at, errorAt, status, i, wantStatus, wantAt, pos: INTEGER;
+
+  PROCEDURE Note;
+  BEGIN
+    Show.Message(s, b, m); Show.Put(s, 10); ASSERT(P.Finish(b, message) = P.Ok);
+    FOR i := 0 TO LEN(message) - 1 DO Show.Put(built, message[i]) END
+  END Note;
+
+BEGIN
+  line.n := 0; again.n := 0;
+  IF delimited THEN
+    REPEAT status := P.Next(all, at, m, errorAt); IF status = P.Ok THEN Note END UNTIL status # P.Ok;
+    pos := 0; REPEAT C.Following(data, pos, wantStatus, wantAt, line, again); IF wantStatus = C.Ok THEN C.Put(line, 10) END UNTIL wantStatus # C.Ok
+  ELSE
+    status := P.Parse(all, m, errorAt); IF status = P.Ok THEN Note END;
+    C.Whole(data, wantStatus, wantAt, line, again); IF wantStatus = C.Ok THEN C.Put(line, 10) END
+  END;
+  Check(ORD(delimited), status, errorAt, wantStatus, wantAt, Show.All(s)); ASSERT(Same(Show.All(built), again))
+END Values;
+
+PROCEDURE Pieces(all: BYTES; size: INTEGER; delimited: BOOLEAN);
+VAR s: Show.Sink; r: R.Reader; e: R.Event; limits: R.Limits; chunk: ARRAY 100 OF BYTE; from, input: Bytes.Range; status, wantStatus, wantAt: INTEGER;
+BEGIN
+  IF delimited THEN R.Defaults(limits); ASSERT(R.ResetDelimited(r, limits) = R.Ok) END;
+  status := R.NeedInput;
+  WHILE (status = R.NeedInput) & (from.start < LEN(all)) DO
+    from.count := LEN(all) - from.start; IF from.count > size THEN from.count := size END;
+    ASSERT(Managed.CopyFrom(all, from, chunk, 0)); INC(from.start, from.count);
+    input.start := 0; input.count := from.count;
+    REPEAT
+      status := R.Next(r, chunk, input, e);
+      IF status = R.Ok THEN
+        Event(s, chunk, e);
+        IF e.kind = R.Length THEN
+          CASE e.number OF
+            17, 37: status := R.Enter(r)
+          | 21 .. 28: status := R.EnterPacked(r, R.Varint)
+          | 29, 31, 33: status := R.EnterPacked(r, R.Fixed32)
+          | 30, 32, 34: status := R.EnterPacked(r, R.Fixed64)
+          ELSE
+          END
+        END
+      END
+    UNTIL status # R.Ok
+  END;
+  IF status = R.NeedInput THEN status := R.Finish(r) END;
+  C.Events(data, delimited, line, wantStatus, wantAt); Check(2 + ORD(delimited), status, R.ErrorAt(r), wantStatus, wantAt, Show.All(s))
+END Pieces;
+
+PROCEDURE Both(delimited: BOOLEAN);
+VAR all: BYTES;
+BEGIN ASSERT(Managed.Freeze(data.at, data.n, all) = Managed.Ok); Values(all, delimited); Pieces(all, 1 + S.Pick(100), delimited)
+END Both;
+
+(* The data that was put together, a part of it, and the data damaged. *)
+PROCEDURE Three(delimited: BOOLEAN);
+VAR size: INTEGER;
+BEGIN Both(delimited); size := data.n; data.n := S.Pick(size + 1); Both(delimited); data.n := size; S.Damage(data); Both(delimited)
+END Three;
+
+PROCEDURE Compare;
+VAR seed, rounds, i, k, at, way, status, depth, most, count, from: INTEGER; text, summary: STRING;
+BEGIN
+  seed := 1; rounds := 2000;
+  IF Process.ArgumentCount() > 0 THEN ASSERT((Process.Argument(0, text) = Process.Ok) & (Text.ParseInt(text, seed, at) = 0)) END;
+  IF Process.ArgumentCount() > 1 THEN ASSERT((Process.Argument(1, text) = Process.Ok) & (Text.ParseInt(text, rounds, at) = 0)) END;
+  S.Seed(seed);
+  FOR i := 0 TO rounds - 1 DO
+    data.n := 0; depth := S.Pick(5); CASE S.Pick(4) OF 0: most := 2 | 1: most := 5 | 2: most := 10 | 3: most := 20 END; S.Message(data, depth, most);
+    IF i MOD 500 = 0 THEN C.Put(data, 7AH); S.Wide(data, 70000); FOR k := 1 TO 70000 DO C.Put(data, ORD("x")) END END;
+    Three(FALSE); data.n := 0; S.RandomBytes(data, S.Pick(30)); Both(FALSE);
+    data.n := 0; count := 1 + S.Pick(4);
+    FOR k := 1 TO count DO
+      whole.n := 0; S.Message(whole, 2, 5); S.Wide(data, whole.n); FOR from := 0 TO whole.n - 1 DO C.Put(data, whole.at[from]) END
+    END;
+    Three(TRUE)
+  END;
+  summary := "seed " + Text.FromInt(seed);
+  FOR way := 0 TO 3 DO
+    CASE way OF 0: text := "; Parse" | 1: text := "; Next" | 2: text := "; Reader" | 3: text := "; Reader, delimited" END; summary := summary + text;
+    FOR status := 0 TO 31 DO IF tally[way, status] > 0 THEN summary := summary + ", status " + Text.FromInt(status) + ": " + Text.FromInt(tally[way, status]) END END
+  END;
+  ASSERT(Out.PrintLine(summary) = 0)
+END Compare;
+
+PROCEDURE main(): INTEGER;
+VAR text: STRING;
+BEGIN
+  IF Process.ArgumentCount() > 0 THEN ASSERT(Process.Argument(0, text) = Process.Ok) END;
+  IF (text = "core") OR (text = "values") THEN Generate.All(text) ELSE Compare END
+RETURN 0 END main;
+END Main.

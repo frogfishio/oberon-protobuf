@@ -1,0 +1,549 @@
+MODULE Codec;
+(* A second protobuf wire codec, written from the encoding guide and not from the library, with which
+   it shares nothing. It works on whole byte strings by position, while the library reads byte by
+   byte.
+
+   The test message T has these fields. Every other number is unknown to the tests.
+     1 int32  2 int64  3 uint32  4 uint64  5 sint32  6 sint64  7 bool  8 enum  9 fixed32  10 fixed64
+     11 sfixed32  12 sfixed64  13 float  14 double  15 string  16 bytes  17 T  (singular)
+     21 .. 37: the same types in the same order, repeated *)
+
+CONST
+  (* The numbers of Protobuf.Status *)
+  Ok* = 0; Done* = 1; Truncated* = 6; Corrupt* = 7; InvalidUTF8* = 8; TooDeep* = 9; TooLarge* = 10; WrongType* = 12;
+  (* Wire types *)
+  Varint* = 0; Fixed64* = 1; Contents* = 2; StartGroup* = 3; EndGroup* = 4; Fixed32* = 5;
+  (* Types of fields, by their number in T *)
+  SInt32 = 5; SInt64 = 6; Boolean = 7; Fix32 = 9; SFix32 = 11; Float = 13; Double = 14; Text* = 15; Message* = 17; Repeated* = 20;
+  Depth = 100; Limit = 16777216;
+  Size* = 400000; Fields = 200000; Nodes = 200000; Store = 4000000;
+
+TYPE
+  Buffer* = RECORD n*: INTEGER; at*: ARRAY Size OF BYTE END;
+  Span = RECORD at, n: INTEGER END;                 (* bytes in store *)
+  Field = RECORD number, kind, word, at: INTEGER; contents, raw: Span END;
+  (* A message has entries, one for each of its fields in T, and an entry has values. *)
+  Node = RECORD
+    number, status, word, first, last, next: INTEGER; span: Span;
+    other, others: INTEGER                          (* of a message: its fields that T does not have, in field *)
+  END;
+  (* Reads the span data from pos on. end is where the innermost message with a known length ends, or -1.
+     limit is the most bytes to read, or -1. *)
+  Source = RECORD data: Span; pos, end, limit, start, status, errorAt: INTEGER; events: BOOLEAN END;
+
+VAR
+  store: ARRAY Store OF BYTE; stored: INTEGER;
+  field: ARRAY Fields OF Field; fields: INTEGER;
+  node: ARRAY Nodes OF Node; nodes: INTEGER;
+  line: Buffer;                                     (* the events *)
+
+(* ---- writing in the shortest form ---- *)
+
+PROCEDURE Put*(VAR b: Buffer; byte: INTEGER);
+BEGIN b.at[b.n] := byte MOD 256; INC(b.n)
+END Put;
+
+(* x shifted right as a word without a sign, by 1 to 63. *)
+PROCEDURE Shift*(x, count: INTEGER): INTEGER;
+BEGIN RETURN ORD(BITS(ASR(x, count)) * {0 .. 63 - count})
+END Shift;
+
+PROCEDURE PutVarint*(VAR b: Buffer; word: INTEGER);
+BEGIN WHILE (word < 0) OR (word > 127) DO Put(b, 128 + word MOD 128); word := Shift(word, 7) END; Put(b, word)
+END PutVarint;
+
+PROCEDURE PutValue*(VAR b: Buffer; kind, word: INTEGER);
+VAR i, count: INTEGER;
+BEGIN
+  IF kind = Varint THEN PutVarint(b, word)
+  ELSE IF kind = Fixed32 THEN count := 4 ELSE count := 8 END; FOR i := 0 TO count - 1 DO Put(b, ASR(word, 8 * i)) END
+  END
+END PutValue;
+
+PROCEDURE PutTag*(VAR b: Buffer; number, kind: INTEGER);
+BEGIN PutVarint(b, 8 * number + kind)
+END PutTag;
+
+(* Move everything from place last on, which is short, before what begins at place mark. *)
+PROCEDURE Front*(VAR b: Buffer; mark, last: INTEGER);
+VAR i, extra: INTEGER; head: ARRAY 32 OF INTEGER;
+BEGIN
+  extra := b.n - last; FOR i := 0 TO extra - 1 DO head[i] := b.at[last + i] END;
+  FOR i := last - 1 TO mark BY -1 DO b.at[i + extra] := b.at[i] END;
+  FOR i := 0 TO extra - 1 DO b.at[mark + i] := head[i] END
+END Front;
+
+(* Turn everything from place mark on into the contents of a field. *)
+PROCEDURE Wrap*(VAR b: Buffer; mark, number: INTEGER);
+VAR last: INTEGER;
+BEGIN last := b.n; PutTag(b, number, Contents); PutVarint(b, last - mark); Front(b, mark, last)
+END Wrap;
+
+(* ---- numbers ---- *)
+
+PROCEDURE WireType*(sort: INTEGER): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  IF sort IN {Fix32, SFix32, Float} THEN kind := Fixed32 ELSIF sort IN {Fix32 + 1, SFix32 + 1, Double} THEN kind := Fixed64
+  ELSE kind := Varint
+  END
+RETURN kind
+END WireType;
+
+(* The bits of a 64-bit number with the value of a 32-bit one. A NaN keeps its fraction in the top bits. *)
+PROCEDURE Widen(bits: INTEGER): INTEGER;
+VAR exponent, fraction, wide: INTEGER;
+BEGIN
+  exponent := bits DIV 800000H MOD 256; fraction := bits MOD 800000H;
+  IF exponent = 255 THEN exponent := 2047
+  ELSIF exponent > 0 THEN INC(exponent, 896)
+  ELSIF fraction > 0 THEN
+    exponent := 897; WHILE fraction < 800000H DO fraction := fraction * 2; DEC(exponent) END; DEC(fraction, 800000H)
+  END;
+  wide := LSL(exponent, 52) + LSL(fraction, 29); IF bits >= 80000000H THEN wide := ORD(BITS(wide) + {63}) END
+RETURN wide
+END Widen;
+
+(* The 32-bit number that Widen made these bits of. *)
+PROCEDURE Narrow(bits: INTEGER): INTEGER;
+VAR exponent, fraction, short: INTEGER;
+BEGIN
+  exponent := ASR(bits, 52) MOD 2048; fraction := ASR(bits, 29) MOD 800000H;
+  IF exponent = 2047 THEN short := 7F800000H + fraction
+  ELSIF exponent >= 897 THEN short := (exponent - 896) * 800000H + fraction
+  ELSIF exponent = 0 THEN short := 0
+  ELSE short := ASR(fraction + 800000H, 897 - exponent)
+  END;
+  IF bits < 0 THEN INC(short, 80000000H) END; ASSERT(Widen(short) = bits)
+RETURN short
+END Narrow;
+
+(* What a word on the wire means. A float gives the bits of a 64-bit number. *)
+PROCEDURE Meaning(sort, word: INTEGER): INTEGER;
+VAR x, low: INTEGER;
+
+  PROCEDURE ZigZag(n: INTEGER): INTEGER;
+  VAR x: INTEGER;
+  BEGIN x := Shift(n, 1); IF ODD(n) THEN x := -x - 1 END
+  RETURN x
+  END ZigZag;
+
+BEGIN
+  low := word MOD 100000000H; x := word;
+  CASE sort OF
+    1, 8, SFix32: x := low; IF low >= 80000000H THEN DEC(x, 100000000H) END
+  | 3, Fix32: x := low
+  | SInt32: x := ZigZag(low)
+  | SInt64: x := ZigZag(word)
+  | Boolean: x := ORD(word # 0)
+  | Float: x := Widen(low)
+  ELSE
+  END
+RETURN x
+END Meaning;
+
+(* The word that an encoder sends for x. *)
+PROCEDURE WordOf(sort, x: INTEGER): INTEGER;
+VAR word: INTEGER;
+BEGIN
+  word := x;
+  IF sort IN {SInt32, SInt64} THEN word := LSL(x, 1); IF x < 0 THEN word := ORD(BITS(word) / {0 .. 63}) END
+  ELSIF sort IN {Fix32, SFix32} THEN word := x MOD 100000000H
+  ELSIF sort = Float THEN word := Narrow(x)
+  END
+RETURN word
+END WordOf;
+
+(* ---- lines that show what was read ---- *)
+
+PROCEDURE Hex*(VAR b: Buffer; x, digits: INTEGER);
+CONST Digits = "0123456789abcdef";
+BEGIN WHILE digits > 0 DO DEC(digits); Put(b, ORD(Digits[ASR(x, 4 * digits) MOD 16])) END
+END Hex;
+
+PROCEDURE PutShort(VAR b: Buffer; word: INTEGER);
+VAR digits: INTEGER;
+BEGIN digits := 1; WHILE (digits < 16) & (Shift(word, 4 * digits) # 0) DO INC(digits) END; Hex(b, word, digits)
+END PutShort;
+
+PROCEDURE PutDecimal(VAR b: Buffer; n: INTEGER);
+BEGIN IF n > 9 THEN PutDecimal(b, n DIV 10) END; Put(b, 48 + n MOD 10)
+END PutDecimal;
+
+PROCEDURE PutBytes(VAR b: Buffer; s: Span; hex: BOOLEAN);
+VAR i: INTEGER;
+BEGIN FOR i := s.at TO s.at + s.n - 1 DO IF hex THEN Hex(b, store[i], 2) ELSE Put(b, store[i]) END END
+END PutBytes;
+
+(* An event: a sign, number, offset and depth, and a word if there is one. *)
+PROCEDURE Event(sign: CHAR; number, at, depth, word: INTEGER; with: BOOLEAN);
+BEGIN
+  Put(line, ORD(sign)); PutShort(line, number); Put(line, ORD(",")); PutShort(line, at); Put(line, ORD(",")); PutShort(line, depth);
+  IF with THEN Put(line, ORD(",")); PutShort(line, word) END
+END Event;
+
+(* ---- reading ---- *)
+
+PROCEDURE Fail(VAR s: Source; status, at: INTEGER);
+BEGIN IF s.status = Ok THEN s.status := status; s.errorAt := at END
+END Fail;
+
+PROCEDURE Open(VAR s: Source; data: Span; pos, end, limit: INTEGER);
+BEGIN
+  s.data := data; s.pos := pos; s.end := end; s.limit := limit; s.start := pos; s.status := Ok; s.errorAt := -1; s.events := FALSE
+END Open;
+
+(* The next byte, or a failure of what began at place at. *)
+PROCEDURE Byte(VAR s: Source; at: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN
+  b := 0;
+  IF s.pos = s.end THEN Fail(s, Corrupt, at)
+  ELSIF s.pos >= s.data.n THEN Fail(s, Truncated, s.data.n)
+  ELSIF (s.limit >= 0) & (s.pos - s.start >= s.limit) THEN Fail(s, TooLarge, at)
+  END;
+  IF s.status = Ok THEN b := store[s.data.at + s.pos]; INC(s.pos) END
+RETURN b
+END Byte;
+
+(* A number of the wire type. *)
+PROCEDURE Number(VAR s: Source; kind, at: INTEGER): INTEGER;
+VAR x, i, b, count: INTEGER;
+BEGIN
+  x := 0; i := 0;
+  IF kind = Varint THEN
+    REPEAT
+      b := Byte(s, at); x := ORD(BITS(x) + BITS(LSL(b MOD 128, 7 * i)));
+      IF (i = 9) & (b > 1) THEN Fail(s, Corrupt, at) END;          (* more than 64 bits, or an eleventh byte *)
+      INC(i)
+    UNTIL (b < 128) OR (s.status # Ok)
+  ELSE
+    IF kind = Fixed32 THEN count := 4 ELSE count := 8 END;
+    WHILE i < count DO x := ORD(BITS(x) + BITS(LSL(Byte(s, at), 8 * i))); INC(i) END
+  END
+RETURN x
+END Number;
+
+PROCEDURE Tag(VAR s: Source; at: INTEGER; VAR number, kind: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  n := Number(s, Varint, at); number := n DIV 8; kind := n MOD 8;
+  IF (n < 8) OR (n >= 100000000H) OR (kind > Fixed32) THEN Fail(s, Corrupt, at) END
+END Tag;
+
+PROCEDURE Length(VAR s: Source; at: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := Number(s, Varint, at);
+  IF (n < 0) OR (n >= 80000000H) OR (s.end >= 0) & (n > s.end - s.pos) THEN Fail(s, Corrupt, at)
+  ELSIF (s.limit >= 0) & (s.pos + n - s.start > s.limit) THEN Fail(s, TooLarge, at)
+  END
+RETURN n
+END Length;
+
+(* The type of the field in T, or 0. *)
+PROCEDURE Sort(number: INTEGER): INTEGER;
+VAR sort: INTEGER;
+BEGIN
+  sort := 0;
+  IF (number >= 1) & (number <= Message) THEN sort := number
+  ELSIF (number > Repeated) & (number <= Repeated + Message) THEN sort := number - Repeated
+  END
+RETURN sort
+END Sort;
+
+(* A field of the message itself begins: note it, unless the events are wanted. *)
+PROCEDURE Note(VAR s: Source; number, kind, at, depth, word: INTEGER);
+VAR f: Field;
+BEGIN
+  IF ~s.events & (depth = 0) & (s.status = Ok) THEN
+    f.number := number; f.kind := kind; f.word := word; f.at := at; field[fields] := f; INC(fields)
+  END
+END Note;
+
+PROCEDURE Plain(VAR s: Source; number, kind, at, depth: INTEGER);
+VAR word: INTEGER; sign: CHAR;
+BEGIN
+  word := Number(s, kind, at); Note(s, number, kind, at, depth, word);
+  IF s.events & (s.status = Ok) THEN
+    IF kind = Varint THEN sign := "v" ELSIF kind = Fixed32 THEN sign := "f" ELSE sign := "g" END;
+    Event(sign, number, at, depth, word, TRUE)
+  END
+END Plain;
+
+(* Read fields up to the end of the message, or of the group with the given number. With events, T
+   says which contents are messages or packed numbers. *)
+PROCEDURE Walk(VAR s: Source; depth, limit, group: INTEGER);
+VAR at, number, kind, size, stop, outer, sort: INTEGER; part: Span; over: BOOLEAN;
+BEGIN
+  over := FALSE;
+  WHILE ~over & (s.status = Ok) DO
+    at := s.pos;
+    IF (group = 0) & ((s.end < 0) & (at = s.data.n) OR (at = s.end)) THEN over := TRUE
+    ELSE
+      Tag(s, at, number, kind);
+      IF s.status # Ok THEN
+      ELSIF kind = EndGroup THEN
+        over := TRUE;
+        IF number # group THEN Fail(s, Corrupt, at) ELSIF s.events THEN Event(")", number, at, depth - 1, 0, FALSE) END
+      ELSIF kind = StartGroup THEN
+        IF depth = limit THEN Fail(s, TooDeep, at)
+        ELSE Note(s, number, kind, at, depth, 0); IF s.events THEN Event("(", number, at, depth, 0, FALSE) END; Walk(s, depth + 1, limit, number)
+        END
+      ELSIF kind # Contents THEN Plain(s, number, kind, at, depth)
+      ELSE
+        size := Length(s, at);
+        IF s.status = Ok THEN
+          stop := s.pos + size; Note(s, number, kind, at, depth, size); sort := 0;
+          IF s.events THEN
+            Event("l", number, at, depth, size, TRUE); sort := Sort(number);
+            IF (sort # Message) & ((number < Repeated) OR (sort >= Text)) THEN sort := 0 END
+          END;
+          IF sort = 0 THEN
+            part.at := s.data.at + s.pos; part.n := size; IF stop > s.data.n THEN part.n := s.data.n - s.pos END;
+            IF s.events & ((part.n > 0) OR (stop <= s.data.n)) THEN
+              Put(line, ORD("=")); PutBytes(line, part, TRUE); IF stop <= s.data.n THEN Put(line, ORD(".")) END
+            END;
+            IF stop > s.data.n THEN Fail(s, Truncated, s.data.n)
+            ELSE IF ~s.events & (depth = 0) THEN field[fields - 1].contents := part END; s.pos := stop
+            END
+          ELSE
+            outer := s.end; s.end := stop;
+            IF sort = Message THEN
+              IF depth = limit THEN Fail(s, TooDeep, at) ELSE Walk(s, depth + 1, limit, 0) END;
+              IF s.status = Ok THEN Event("}", number, s.pos, depth, 0, FALSE) END
+            ELSE
+              WHILE (s.pos # stop) & (s.status = Ok) DO Plain(s, number, WireType(sort), s.pos, depth) END;
+              IF s.status = Ok THEN Event("]", number, s.pos, depth, 0, FALSE) END
+            END;
+            s.end := outer
+          END
+        END
+      END
+    END
+  END
+END Walk;
+
+(* Put the input into the store, which is emptied. *)
+PROCEDURE Load(data: Buffer; VAR s: Span);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO data.n - 1 DO store[i] := data.at[i] END; stored := data.n; fields := 0; nodes := 0; s.at := 0; s.n := data.n
+END Load;
+
+(* What Protobuf.Reader gives for a message or for delimited messages: status, offset, and the events. *)
+PROCEDURE Events*(data: Buffer; delimited: BOOLEAN; VAR events: Buffer; VAR status, errorAt: INTEGER);
+VAR s: Source; all: Span; size, pos: INTEGER;
+BEGIN
+  Load(data, all); line.n := 0; status := Ok; errorAt := -1;
+  IF ~delimited THEN Open(s, all, 0, -1, Limit); s.events := TRUE; Walk(s, 0, Depth, 0)
+  ELSE
+    pos := 0; s.status := Ok; s.errorAt := -1;
+    WHILE (pos < all.n) & (s.status = Ok) DO
+      Open(s, all, pos, -1, -1); s.events := TRUE; size := Length(s, pos); IF size > Limit THEN Fail(s, TooLarge, pos) END;
+      IF s.status = Ok THEN Event("{", 0, pos, 0, size, TRUE); s.end := s.pos + size; Walk(s, 0, Depth, 0); pos := s.pos END;
+      IF s.status = Ok THEN Event("}", 0, pos, 0, 0, FALSE) END
+    END
+  END;
+  status := s.status; errorAt := s.errorAt; events.n := line.n; FOR pos := 0 TO line.n - 1 DO events.at[pos] := line.at[pos] END
+END Events;
+
+(* Note the fields of the message itself, without looking into contents. They are first to fields - 1. *)
+PROCEDURE Split(data: Span; limit, end, pos: INTEGER; VAR first, status, errorAt: INTEGER);
+VAR s: Source; i, stop: INTEGER;
+BEGIN
+  IF end < 0 THEN Open(s, data, pos, -1, Limit) ELSE Open(s, data, pos, end, -1) END; first := fields; Walk(s, 0, limit, 0);
+  IF s.status = Ok THEN
+    FOR i := first TO fields - 1 DO
+      IF i + 1 < fields THEN stop := field[i + 1].at ELSE stop := s.pos END;
+      field[i].raw.at := data.at + field[i].at; field[i].raw.n := stop - field[i].at
+    END
+  END;
+  status := s.status; errorAt := s.errorAt
+END Split;
+
+(* Add an empty node to the list of owner, or to none if owner < 0. *)
+PROCEDURE New(owner, number: INTEGER): INTEGER;
+VAR n: Node;
+BEGIN
+  n.number := number; n.first := -1; n.last := -1; n.next := -1; node[nodes] := n;
+  IF owner >= 0 THEN
+    IF node[owner].last < 0 THEN node[owner].first := nodes ELSE node[node[owner].last].next := nodes END; node[owner].last := nodes
+  END;
+  INC(nodes)
+RETURN nodes - 1
+END New;
+
+(* Is it UTF-8? By the table of RFC 3629. *)
+PROCEDURE IsText(s: Span): BOOLEAN;
+VAR i, stop, need, low, high, b: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := s.at; stop := s.at + s.n; ok := TRUE;
+  WHILE ok & (i < stop) DO
+    b := store[i]; INC(i); need := 0; low := 80H; high := 0BFH;
+    IF b < 80H THEN
+    ELSIF (b >= 0C2H) & (b <= 0DFH) THEN need := 1
+    ELSIF (b >= 0E0H) & (b <= 0EFH) THEN need := 2; IF b = 0E0H THEN low := 0A0H ELSIF b = 0EDH THEN high := 9FH END
+    ELSIF (b >= 0F0H) & (b <= 0F4H) THEN need := 3; IF b = 0F0H THEN low := 90H ELSIF b = 0F4H THEN high := 8FH END
+    ELSE ok := FALSE
+    END;
+    WHILE ok & (need > 0) DO
+      ok := i < stop; IF ok THEN ok := (store[i] >= low) & (store[i] <= high) END; low := 80H; high := 0BFH; DEC(need); INC(i)
+    END
+  END
+RETURN ok
+END IsText;
+
+(* All parts of a message one behind the other, as merging asks for. *)
+PROCEDURE Join(first, last, number: INTEGER; VAR all: Span);
+VAR i, k, parts: INTEGER;
+BEGIN
+  parts := 0; all.at := stored; all.n := 0;
+  FOR i := first TO last DO
+    IF field[i].number = number THEN
+      INC(parts); FOR k := 0 TO field[i].contents.n - 1 DO store[stored] := store[field[i].contents.at + k]; INC(stored) END
+    END
+  END;
+  all.n := stored - all.at; ASSERT(parts > 0)
+END Join;
+
+(* The value of a message of type T, at a depth. *)
+PROCEDURE Read(data: Span; level: INTEGER; VAR m, status, errorAt: INTEGER);
+VAR first, last, number, entry, i, v, ignored, before, inner, why: INTEGER; s: Source; repeated: BOOLEAN;
+
+  (* The next value of a field: a singular one replaces the one before. *)
+  PROCEDURE Value;
+  BEGIN IF ~repeated THEN node[entry].first := -1; node[entry].last := -1 END; v := New(entry, number)
+  END Value;
+
+  PROCEDURE Numbers(f: Field; sort: INTEGER);
+  VAR word: INTEGER;
+  BEGIN
+    IF f.kind = WireType(sort) THEN Value; node[v].word := Meaning(sort, f.word)
+    ELSIF ~repeated OR (f.kind # Contents) THEN why := WrongType
+    ELSE
+      Open(s, f.contents, 0, f.contents.n, -1);
+      WHILE (s.pos # s.end) & (s.status = Ok) DO
+        word := Number(s, WireType(sort), s.pos); IF s.status = Ok THEN Value; node[v].word := Meaning(sort, word) END
+      END;
+      why := s.status
+    END
+  END Numbers;
+
+  PROCEDURE Part(f: Field; sort: INTEGER);
+  BEGIN
+    IF f.kind # Contents THEN why := WrongType
+    ELSIF (sort = Text) & ~IsText(f.contents) THEN why := InvalidUTF8
+    ELSIF sort = Message THEN
+      IF level = Depth THEN why := TooDeep
+      ELSE before := fields; Split(f.contents, Depth - level - 1, f.contents.n, 0, ignored, why, ignored); fields := before
+      END
+    END;
+    IF why = Ok THEN Value; node[v].span := f.contents END
+  END Part;
+
+BEGIN
+  m := New(-1, 0); Split(data, Depth - level, -1, 0, first, status, errorAt); last := fields - 1;
+  IF status = Ok THEN
+    FOR number := 1 TO Repeated + Message DO
+      IF Sort(number) > 0 THEN
+        repeated := number > Repeated; entry := -1; why := Ok; i := first;
+        WHILE (i <= last) & (why = Ok) DO
+          IF field[i].number = number THEN
+            IF entry < 0 THEN entry := New(m, number) END;
+            IF Sort(number) < Text THEN Numbers(field[i], Sort(number)) ELSE Part(field[i], Sort(number)) END
+          END;
+          INC(i)
+        END;
+        IF (entry >= 0) & (why = Ok) & (Sort(number) = Message) THEN
+          IF ~repeated THEN Join(first, last, number, node[node[entry].first].span) END;
+          v := node[entry].first;
+          WHILE (v >= 0) & (why = Ok) DO Read(node[v].span, level + 1, inner, why, ignored); node[v].word := inner; v := node[v].next END
+        END;
+        IF entry >= 0 THEN node[entry].status := why END
+      END
+    END;
+    node[m].other := first; node[m].others := last
+  END
+END Read;
+
+(* A line that shows what the typed calls give. *)
+PROCEDURE Dump(m: INTEGER; VAR b: Buffer);
+VAR entry, v, i: INTEGER;
+
+  PROCEDURE One(v, sort: INTEGER);
+  BEGIN
+    IF sort = Message THEN Put(b, ORD("{")); Dump(node[v].word, b); Put(b, ORD("}"))
+    ELSIF sort >= Text THEN PutBytes(b, node[v].span, TRUE); Put(b, ORD("."))
+    ELSE PutShort(b, node[v].word)
+    END
+  END One;
+
+BEGIN
+  entry := node[m].first;
+  WHILE entry >= 0 DO
+    v := node[entry].first;
+    IF node[entry].status # Ok THEN
+      PutDecimal(b, node[entry].number); Put(b, ORD("!")); PutDecimal(b, node[entry].status); Put(b, ORD(";"))
+    ELSIF v >= 0 THEN
+      PutDecimal(b, node[entry].number);
+      IF node[entry].number < Repeated THEN Put(b, ORD("=")); One(v, node[entry].number)
+      ELSE
+        Put(b, ORD("[")); WHILE v >= 0 DO One(v, node[entry].number - Repeated); Put(b, ORD(",")); v := node[v].next END; Put(b, ORD("]"))
+      END;
+      Put(b, ORD(";"))
+    END;
+    entry := node[entry].next
+  END;
+  FOR i := node[m].other TO node[m].others DO
+    IF Sort(field[i].number) = 0 THEN
+      Put(b, ORD("?")); PutDecimal(b, field[i].number); Put(b, ORD(":")); PutDecimal(b, field[i].kind); Put(b, ORD(";"))
+    END
+  END
+END Dump;
+
+(* T again, in the order and form in which the test client builds it: known fields by number, numbers of
+   repeated fields packed, and then the unknown fields unchanged. *)
+PROCEDURE Encode(m: INTEGER; VAR b: Buffer);
+VAR entry, v, i, number, sort, mark: INTEGER;
+BEGIN
+  entry := node[m].first;
+  WHILE entry >= 0 DO
+    v := node[entry].first; number := node[entry].number; sort := Sort(number);
+    IF (node[entry].status = Ok) & (v >= 0) THEN
+      mark := b.n;
+      IF sort >= Text THEN
+        WHILE v >= 0 DO
+          mark := b.n; IF sort = Message THEN Encode(node[v].word, b) ELSE PutBytes(b, node[v].span, FALSE) END;
+          Wrap(b, mark, number); v := node[v].next
+        END
+      ELSIF number < Repeated THEN PutTag(b, number, WireType(sort)); PutValue(b, WireType(sort), WordOf(sort, node[v].word))
+      ELSE WHILE v >= 0 DO PutValue(b, WireType(sort), WordOf(sort, node[v].word)); v := node[v].next END; Wrap(b, mark, number)
+      END
+    END;
+    entry := node[entry].next
+  END;
+  FOR i := node[m].other TO node[m].others DO IF Sort(field[i].number) = 0 THEN PutBytes(b, field[i].raw, FALSE) END END
+END Encode;
+
+(* What Protobuf.Parse and the typed calls give: status, offset, and if Ok the value and the message
+   built again, which are added to value and again. *)
+PROCEDURE Whole*(data: Buffer; VAR status, errorAt: INTEGER; VAR value, again: Buffer);
+VAR all: Span; m: INTEGER;
+BEGIN Load(data, all); Read(all, 0, m, status, errorAt); IF status = Ok THEN Dump(m, value); Encode(m, again) END
+END Whole;
+
+(* The same for Protobuf.Next at pos, which moves behind the message. *)
+PROCEDURE Following*(data: Buffer; VAR pos, status, errorAt: INTEGER; VAR value, again: Buffer);
+VAR s: Source; all, part: Span; size, first, m: INTEGER;
+BEGIN
+  Load(data, all);
+  IF pos = all.n THEN status := Done; errorAt := -1
+  ELSE
+    Open(s, all, pos, -1, -1); size := Length(s, pos); IF size > Limit THEN Fail(s, TooLarge, pos) END; status := s.status; errorAt := s.errorAt;
+    IF status = Ok THEN Split(all, Depth, s.pos + size, s.pos, first, status, errorAt) END;
+    IF status = Ok THEN
+      part.at := all.at + s.pos; part.n := size; fields := 0; Read(part, 0, m, status, errorAt); Dump(m, value); Encode(m, again); pos := s.pos + size
+    END
+  END
+END Following;
+END Codec.

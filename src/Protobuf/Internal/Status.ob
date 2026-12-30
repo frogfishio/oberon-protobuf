@@ -1,0 +1,35 @@
+MODULE Protobuf.Internal.Status;
+(* Internal: this may change in any version. The one numbering of statuses and of kinds, free of STRING so that
+   the streaming modules work without a heap. Clients read these names from Protobuf, Protobuf.Reader or
+   Protobuf.Writer. *)
+
+CONST
+  Ok* = 0; Done* = 1; NeedInput* = 2; InvalidRange* = 3; InvalidState* = 4; NoSpace* = 5;
+  Truncated* = 6; Corrupt* = 7; InvalidUTF8* = 8; TooDeep* = 9; TooLarge* = 10;
+  Missing* = 11; WrongType* = 12; Overflow* = 13;
+
+  (* The six wire types, with their numbers from the encoding guide. *)
+  Varint* = 0; Fixed64* = 1; Length* = 2; StartGroup* = 3; EndGroup* = 4; Fixed32* = 5;
+  (* More kinds of event. *)
+  Data* = 6; StartMessage* = 7; EndMessage* = 8; EndPacked* = 9;
+
+  MaxNumber* = 536870911;                    (* the largest field number: LIMITS.md#fixed-by-the-standard *)
+  MaxSize* = 2147483647;                     (* the largest message: LIMITS.md#fixed-by-the-standard *)
+  MaxDepth* = 256;                           (* LIMITS.md#deepest-nesting *)
+  DefaultDepth = 100; DefaultSize = 16777216;     (* LIMITS.md#defaults *)
+
+TYPE
+  (** What a receiver accepts in one message. Call Defaults first and then change what you need. 0 allows none.
+      depth: messages and groups inside each other, not counting the message itself, up to MaxDepth.
+      size: encoded bytes of the message, up to MaxSize. *)
+  Limits* = RECORD depth*, size*: INTEGER END;
+
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.depth := DefaultDepth; limits.size := DefaultSize
+END Defaults;
+
+(* TRUE if every limit is from 0 to its maximum. *)
+PROCEDURE Valid*(limits: Limits): BOOLEAN;
+RETURN (limits.depth >= 0) & (limits.depth <= MaxDepth) & (limits.size >= 0) & (limits.size <= MaxSize)
+END Valid;
+END Protobuf.Internal.Status.

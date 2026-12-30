@@ -1,0 +1,142 @@
+(* This file has the names and types. The rest of the module is in src/Protobuf:
+   Build.ob     building a message
+   Parse.ob     from bytes to a checked Message, and the walk over its fields
+   Access.ob    asking a Message for one value
+   Repeated.ob  asking it for a list
+   Lists.ob     lists of numbers *)
+(*! Is there a .proto file and no generated code? This reads and writes such messages by hand: you name each field by its number, and
+    the name of each call has the type from the file. For input in pieces, or without a heap, take Protobuf.Reader and
+    Protobuf.Writer. *)
+(** Protocol Buffers messages by hand, without a code generator: build one with a call for each field, or check one and ask it for
+    typed fields.
+
+    A Get call finds a field by its number. An absent field has the value that protobuf gives it: 0, FALSE, an empty string or list. Has tells
+    whether it was there, and GetMessage gives Missing for an absent message. If a field was sent several times the last one counts, and a list
+    has all of them. A call that does not return Ok leaves its variable as it was: WrongType, Overflow, InvalidUTF8, Corrupt or TooDeep, or InvalidRange
+    for a field number outside 1 .. MaxNumber.
+
+    Each Get call, and also Has, WireType and LastOf, reads the whole message once. For very many different fields go through the message with
+    NextField instead. Each GetEntry reads all entries of the map, so the work for many lookups in one map grows with the square of its size.
+    Go through the entries once with MessageAt instead, and take the keys that you need.
+
+    A Put call appends a field. It has no status: Finish gives the first mistake, and FailedField says where it was. *)
+MODULE Protobuf;
+IMPORT S := Protobuf.Internal.Status;
+
+CONST
+  (** It worked. *)
+  Ok* = S.Ok;
+  (** Next: there is no further message. Not a failure. *)
+  Done* = S.Done;
+  (** A limit, an offset or a field number is outside its range. *)
+  InvalidRange* = S.InvalidRange;
+  (** Finish: BeginMessage and EndMessage do not pair up. *)
+  InvalidState* = S.InvalidState;
+  (** The data ends too early. More of it may help. *)
+  Truncated* = S.Truncated;
+  (** The data is not a protobuf message. More of it does not help. *)
+  Corrupt* = S.Corrupt;
+  (** A string is not UTF-8. GetBytes gives its bytes. *)
+  InvalidUTF8* = S.InvalidUTF8;
+  (** More messages and groups inside each other than the limit depth. *)
+  TooDeep* = S.TooDeep;
+  (** More bytes than the limit size, or a field announces more. *)
+  TooLarge* = S.TooLarge;
+  (** GetMessage: the message was not sent. GetEntry: no entry has this key. *)
+  Missing* = S.Missing;
+  (** The field is there, at least once with a wire type that does not fit the call. *)
+  WrongType* = S.WrongType;
+  (** The variable, or the type of the field, cannot hold the number. *)
+  Overflow* = S.Overflow;
+
+  (** WireType: a number as int32, int64, uint32, uint64, sint32, sint64, bool or enum. *)
+  Varint* = S.Varint;
+  (** WireType: a number as fixed64, sfixed64 or double. *)
+  Fixed64* = S.Fixed64;
+  (** WireType: a string, bytes, a message or packed numbers. *)
+  Length* = S.Length;
+  (** WireType: a group. No Get call reads one, but Protobuf.Reader does. *)
+  Group* = S.StartGroup;
+  (** WireType: a number as fixed32, sfixed32 or float. *)
+  Fixed32* = S.Fixed32;
+
+  (** The field number of the key in an entry of a map. *)
+  Key* = 1;
+  (** The field number of the value in an entry of a map. *)
+  Value* = 2;
+
+  (** The largest field number. *)
+  MaxNumber* = S.MaxNumber;
+  (** The largest limit depth, and how many messages BeginMessage opens inside each other. PutMessage, PutFields and PutBytes do not
+      count what is nested in what they put, so a message can become deeper than this library reads: then reading gives TooDeep. *)
+  MaxDepth* = S.MaxDepth;
+  (** The largest limit size, and the largest message that protobuf allows. *)
+  MaxSize* = S.MaxSize;
+
+TYPE
+  (** What Parse accepts in one message. Call Defaults first, and then change what you need. 0 allows none.
+      depth: messages and groups inside each other, not counting the message itself, up to MaxDepth.
+      size: encoded bytes of the message, up to MaxSize. *)
+  Limits* = S.Limits;
+
+  (* wire is the fields as they were sent. level counts the messages around it. *)
+  (** A checked message. A plain value: assign it, keep it, never close it. A new one has no fields. *)
+  Message* = RECORD wire: BYTES; limits: Limits; level: INTEGER END;
+
+  (* The elements of a repeated field, eight bytes for each: a number, or the place of the contents in
+     wire (start * 2^32 + size). *)
+  (** What all lists have in common: Count works for each. Declare variables of the types below. Lists are plain values, and a new
+      one is empty. *)
+  List* = RECORD items: BYTES END;
+  (** Numbers as INTEGER: AddInt, IntAt. *)
+  Ints* = RECORD (List) END;
+  (** Numbers as UINT64, for uint64 and fixed64: AddWord, WordAt. *)
+  Words* = RECORD (List) END;
+  (** Numbers as REAL, for float and double: AddReal, RealAt. *)
+  Reals* = RECORD (List) END;
+  (** Truth values: AddBool, BoolAt. *)
+  Bools* = RECORD (List) END;
+  (** What GetStrings gives. Read it with StringAt. *)
+  Strings* = RECORD (List) wire: BYTES END;
+  (** What GetByteStrings gives. Read it with BytesAt. *)
+  ByteStrings* = RECORD (List) wire: BYTES END;
+  (** What GetMessages gives: repeated messages, or the entries of a map. Read it with MessageAt and GetEntry. *)
+  Messages* = RECORD (List) wire: BYTES; limits: Limits; level: INTEGER END;
+
+  Level = RECORD number: INTEGER; data: BYTES END;
+  (** A message that is being built. A new one is ready. It keeps the first mistake, and Finish gives it. *)
+  Builder* = RECORD
+    failure, depth: INTEGER;
+    failedField: STRING;
+    levels: ARRAY MaxDepth + 1 OF Level      (* level 0 is the message, the others open nested messages: LIMITS.md#deepest-nesting *)
+  END;
+
+(** Set the limits that Parse and Next use: a depth of 100 and a size of 16 MiB. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN S.Defaults(limits)
+END Defaults;
+
+(** One plain sentence for a status of this module, of Protobuf.Reader or of Protobuf.Writer. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "The operation succeeded."
+  | Done: s := "There are no more messages."
+  | S.NeedInput: s := "The reader needs more input."
+  | InvalidRange: s := "An argument is outside its allowed range."
+  | InvalidState: s := "The calls that write a message do not fit together."
+  | S.NoSpace: s := "The output array is too small."
+  | Truncated: s := "The message ends too early."
+  | Corrupt: s := "The data is not a protobuf message."
+  | InvalidUTF8: s := "A string in the message is not valid UTF-8."
+  | TooDeep: s := "The message has too many messages inside each other."
+  | TooLarge: s := "The message is too large."
+  | Missing: s := "There is no such message or entry."
+  | WrongType: s := "The field has another type."
+  | Overflow: s := "The number does not fit the requested type."
+  ELSE s := "Unknown protobuf status."
+  END
+RETURN s
+END Describe;
+END Protobuf.

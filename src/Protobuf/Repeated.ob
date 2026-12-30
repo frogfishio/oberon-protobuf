@@ -1,0 +1,199 @@
+MODULE Protobuf;
+(* Asking a Message for a repeated field. The result is a list of all elements, in the order in which
+   they were sent. An absent field gives an empty list and Ok, because protobuf cannot tell the two apart.
+   Lists are plain values. *)
+IMPORT R := Protobuf.Reader, W := Protobuf.Internal.Wire, Texts := Text, UTF8 := Text.UTF8, U := Bits.U64;
+
+(* All numbers of a field, packed or not, or some of each, as Wire.Decode gives them. *)
+PROCEDURE Numbers(m: Message; number, type: INTEGER; VAR items: BYTES): INTEGER;
+VAR c: Cursor; e: R.Event; t: Table; status, kind: INTEGER;
+BEGIN
+  kind := W.KindOf(type); Begin(c, m, 0); status := Seek(c, number, e);
+  WHILE status = Ok DO
+    IF e.kind = kind THEN Append(t, W.Decode(type, U.ToWord(e.word)))
+    ELSIF e.kind = R.Length THEN status := R.EnterPacked(c.r, kind)
+    ELSIF e.kind # R.EndPacked THEN status := WrongType
+    END;
+    IF status = Ok THEN status := Seek(c, number, e) END
+  END;
+  IF status = Done THEN Freeze(t, items); status := Ok END
+RETURN status
+END Numbers;
+
+(** A repeated int32 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetInt32s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.Int32, x.items)
+END GetInt32s;
+
+(** A repeated int64 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetInt64s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.Int64, x.items)
+END GetInt64s;
+
+(** A repeated uint32 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetUInt32s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.UInt32, x.items)
+END GetUInt32s;
+
+(** A repeated uint64 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetUInt64s*(m: Message; number: INTEGER; VAR x: Words): INTEGER;
+RETURN Numbers(m, number, W.UInt64, x.items)
+END GetUInt64s;
+
+(** A repeated sint32 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetSInt32s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.SInt32, x.items)
+END GetSInt32s;
+
+(** A repeated sint64 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetSInt64s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.SInt64, x.items)
+END GetSInt64s;
+
+(** A repeated bool field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetBools*(m: Message; number: INTEGER; VAR x: Bools): INTEGER;
+RETURN Numbers(m, number, W.Bool, x.items)
+END GetBools;
+
+(** The numbers of a repeated enum field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetEnums*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.Enum, x.items)
+END GetEnums;
+
+(** A repeated fixed32 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetFixed32s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.Fixed32, x.items)
+END GetFixed32s;
+
+(** A repeated fixed64 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetFixed64s*(m: Message; number: INTEGER; VAR x: Words): INTEGER;
+RETURN Numbers(m, number, W.Fixed64, x.items)
+END GetFixed64s;
+
+(** A repeated sfixed32 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetSFixed32s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.SFixed32, x.items)
+END GetSFixed32s;
+
+(** A repeated sfixed64 field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetSFixed64s*(m: Message; number: INTEGER; VAR x: Ints): INTEGER;
+RETURN Numbers(m, number, W.SFixed64, x.items)
+END GetSFixed64s;
+
+(** A repeated float field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetFloats*(m: Message; number: INTEGER; VAR x: Reals): INTEGER;
+RETURN Numbers(m, number, W.Float, x.items)
+END GetFloats;
+
+(** A repeated double field, packed or not. Corrupt if a packed one ends inside a number. *)
+PROCEDURE GetDoubles*(m: Message; number: INTEGER; VAR x: Reals): INTEGER;
+RETURN Numbers(m, number, W.Double, x.items)
+END GetDoubles;
+
+(* The place of every occurrence of a field with contents. *)
+PROCEDURE Places(m: Message; number: INTEGER; messages: BOOLEAN; VAR items: BYTES): INTEGER;
+VAR c: Cursor; e: R.Event; t: Table; status: INTEGER;
+BEGIN
+  Begin(c, m, 0); status := Seek(c, number, e);
+  WHILE status = Ok DO
+    IF e.kind # R.Length THEN status := WrongType
+    ELSE
+      Append(t, R.Offset(c.r) * W.TwoTo32 + e.size);
+      IF messages THEN status := CheckNested(c) ELSE Pass(c, e) END;
+      IF status = Ok THEN status := Seek(c, number, e) END
+    END
+  END;
+  IF status = Done THEN Freeze(t, items); status := Ok END
+RETURN status
+END Places;
+
+(* Element index of a list with places. *)
+PROCEDURE Part(l: List; wire: BYTES; index: INTEGER): BYTES;
+VAR place: INTEGER;
+BEGIN place := Item(l, index)
+RETURN Slice(wire, place DIV W.TwoTo32, place MOD W.TwoTo32)
+END Part;
+
+(** A repeated bytes field. *)
+PROCEDURE GetByteStrings*(m: Message; number: INTEGER; VAR x: ByteStrings): INTEGER;
+VAR status: INTEGER; items: BYTES;
+BEGIN status := Places(m, number, FALSE, items); IF status = Ok THEN x.items := items; x.wire := m.wire END
+RETURN status
+END GetByteStrings;
+
+(** A repeated string field. InvalidUTF8 if any element is not UTF-8. *)
+PROCEDURE GetStrings*(m: Message; number: INTEGER; VAR x: Strings): INTEGER;
+VAR status, i, bad: INTEGER; l: List; text: STRING;
+BEGIN
+  status := Places(m, number, FALSE, l.items);
+  WHILE (status = Ok) & (i < Count(l)) DO
+    IF Texts.Decode(Part(l, m.wire, i), text, bad) # UTF8.Ok THEN status := InvalidUTF8 END; INC(i)
+  END;
+  IF status = Ok THEN x.items := l.items; x.wire := m.wire END
+RETURN status
+END GetStrings;
+
+(** Repeated messages, and the entries of a map. Corrupt or TooDeep if any element is not a message. *)
+PROCEDURE GetMessages*(m: Message; number: INTEGER; VAR x: Messages): INTEGER;
+VAR status: INTEGER; items: BYTES;
+BEGIN
+  status := Places(m, number, TRUE, items);
+  IF status = Ok THEN x.items := items; x.wire := m.wire; x.limits := m.limits; x.level := m.level + 1 END
+RETURN status
+END GetMessages;
+
+(* ---- Elements, from 0 to Count - 1. Like an array, a list traps on any other index. ---- *)
+
+(** Element index of the list, from 0 to Count - 1. Any other index traps. *)
+PROCEDURE IntAt*(list: Ints; index: INTEGER): INTEGER;
+RETURN Item(list, index)
+END IntAt;
+
+(** Element index of the list, from 0 to Count - 1. Any other index traps. *)
+PROCEDURE WordAt*(list: Words; index: INTEGER): UINT64;
+RETURN U.FromWord(Item(list, index))
+END WordAt;
+
+(** Element index of the list, from 0 to Count - 1. Any other index traps. *)
+PROCEDURE RealAt*(list: Reals; index: INTEGER): REAL;
+RETURN W.BitsReal(Item(list, index))
+END RealAt;
+
+(** Element index of the list, from 0 to Count - 1. Any other index traps. *)
+PROCEDURE BoolAt*(list: Bools; index: INTEGER): BOOLEAN;
+RETURN Item(list, index) = 1
+END BoolAt;
+
+(** Element index of the list, from 0 to Count - 1. Any other index traps. *)
+PROCEDURE StringAt*(list: Strings; index: INTEGER): STRING;
+VAR text: STRING; bad: INTEGER;
+BEGIN ASSERT(Texts.Decode(Part(list, list.wire, index), text, bad) = UTF8.Ok)       (* GetStrings checked it *)
+RETURN text
+END StringAt;
+
+(** Element index of the list, from 0 to Count - 1. Any other index traps. *)
+PROCEDURE BytesAt*(list: ByteStrings; index: INTEGER): BYTES;
+RETURN Part(list, list.wire, index)
+END BytesAt;
+
+(** Set x to element index of the list, from 0 to Count - 1. Any other index traps. *)
+PROCEDURE MessageAt*(list: Messages; index: INTEGER; VAR x: Message);
+VAR m: Message;
+BEGIN m.wire := Part(list, list.wire, index); m.limits := list.limits; m.level := list.level; x := m
+END MessageAt;
+
+(** The entry of a map with string keys that has this key. The last one counts. Missing if there is
+   none, and entry is unchanged. Read its value with a Get call and the number Value. Each call reads all entries: for many keys go through
+   the entries once with MessageAt. *)
+PROCEDURE GetEntry*(map: Messages; key: STRING; VAR entry: Message): INTEGER;
+VAR i, status: INTEGER; m, found: Message; k: STRING; any: BOOLEAN;
+BEGIN
+  WHILE (status = Ok) & (i < Count(map)) DO
+    MessageAt(map, i, m); INC(i);
+    status := GetString(m, Key, k);       (* an absent key is the empty string *)
+    IF (status = Ok) & (k = key) THEN found := m; any := TRUE END
+  END;
+  IF status = Ok THEN IF any THEN entry := found ELSE status := Missing END END
+RETURN status
+END GetEntry;
+END Protobuf.

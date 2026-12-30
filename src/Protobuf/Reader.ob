@@ -1,0 +1,462 @@
+(*! Is the whole message in memory, as BYTES? Then the Get calls of module Protobuf are easier. This is for input in pieces, and
+    for programs without a heap. *)
+(** Reads messages as a stream of events, from input that may be cut anywhere. It allocates nothing and keeps no reference to the
+    input. A Reader that was never touched is ready, with the default limits.
+
+    The wire format does not say whether the contents of a Length field are a text, bytes, a nested message or packed
+    numbers. The reader gives the head of the field first. Then call Enter to read the contents as a message, EnterPacked to
+    read them as numbers, or just go on to get their bytes. *)
+MODULE Protobuf.Reader;
+IMPORT S := Protobuf.Internal.Status, W := Protobuf.Internal.Wire, B := Bytes, U := Bits.U64;
+
+CONST
+  (** Next: there is an event. *)
+  Ok* = S.Ok;
+  (** All input is used up and the next event is not complete. Offer more, or call Finish. *)
+  NeedInput* = S.NeedInput;
+  (** The range is outside the array, a limit is out of range, or EnterPacked does not know the kind. Nothing changed. *)
+  InvalidRange* = S.InvalidRange;
+  (** The call does not fit what Next gave last. Nothing changed. *)
+  InvalidState* = S.InvalidState;
+  (** Finish: the input ended inside something. *)
+  Truncated* = S.Truncated;
+  (** The input is not a protobuf message. *)
+  Corrupt* = S.Corrupt;
+  (** More messages and groups inside each other than the limit depth. *)
+  TooDeep* = S.TooDeep;
+  (** More bytes than the limit size, or a field announces more. *)
+  TooLarge* = S.TooLarge;
+  (** An As call: the event has another wire type. *)
+  WrongType* = S.WrongType;
+
+  (** Event: a number. AsInt32, AsInt64, AsUInt32, AsUInt64, AsSInt32, AsSInt64, AsBool or AsEnum gives its value. *)
+  Varint* = S.Varint;
+  (** Event: a number of eight bytes, for AsFixed64, AsSFixed64 or AsDouble. *)
+  Fixed64* = S.Fixed64;
+  (** Event: a number of four bytes, for AsFixed32, AsSFixed32 or AsFloat. *)
+  Fixed32* = S.Fixed32;
+  (** Event: the head of a field with size bytes of contents. *)
+  Length* = S.Length;
+  (** Event: some bytes of those contents. *)
+  Data* = S.Data;
+  (** Event: the end of what Enter began, and of a delimited message. *)
+  EndMessage* = S.EndMessage;
+  (** Event: the end of what EnterPacked began. *)
+  EndPacked* = S.EndPacked;
+  (** Event: a group begins. Its fields follow. *)
+  StartGroup* = S.StartGroup;
+  (** Event: a group ends. *)
+  EndGroup* = S.EndGroup;
+  (** Event: a delimited message begins. Only after ResetDelimited. *)
+  StartMessage* = S.StartMessage;
+
+  (** The largest limit depth. *)
+  MaxDepth* = S.MaxDepth;
+  (** The largest limit size, and the largest message that protobuf allows. *)
+  MaxSize* = S.MaxSize;
+  Unbounded = 7FFFFFFFFFFFFFFFH;    (* no end: LIMITS.md#fixed-by-the-standard *)
+
+  (* What the next byte belongs to. *)
+  Tag = 0; Value = 1; Contents = 2;
+
+TYPE
+  (** What a Reader accepts in one message. Call Defaults first, and then change what you need. 0 allows none.
+      depth: messages and groups inside each other, not counting the message itself, up to MaxDepth.
+      size: encoded bytes of the message, up to MaxSize. *)
+  Limits* = S.Limits;
+
+  (** What Next gives. Fields that do not belong to the kind are zero.
+      kind: one of the kinds of event above.
+      number: the field number; 0 for a delimited message.
+      offset: where the field starts, counted over all input.
+      depth: the messages and groups around the field; 0 in the message itself.
+      word: for Varint, Fixed32 and Fixed64 the number as it was sent.
+      size: for Length, Data and StartMessage the bytes of the whole contents.
+      before, part, last: for Data. If the input ends inside the contents, the rest follows in more events. before is
+      how many bytes earlier events gave, part is where the bytes of this event are in src, and last says that no more
+      follow. *)
+  Event* = RECORD
+    kind*, number*, offset*, depth*: INTEGER;
+    word*: UINT64;
+    size*, before*: INTEGER;
+    part*: B.Range;
+    last*: BOOLEAN
+  END;
+
+  Frame = RECORD number, end: INTEGER; group: BOOLEAN END;   (* end: the offset where the contents end *)
+
+  (** The place in the input, and what is open there. Copying it copies the place. *)
+  Reader* = RECORD
+    limits: Limits; limited: BOOLEAN;   (* FALSE: Reset was never called, and Next sets the defaults *)
+    delimited: BOOLEAN;           (* the outermost frame is a message with its length in front *)
+    failure, errorAt: INTEGER;
+    consumed: INTEGER;            (* input bytes taken *)
+    at: INTEGER;                  (* where the current field starts *)
+    phase: INTEGER;
+    varint: W.Varint;             (* the bytes of a tag or value so far, also of a fixed one *)
+    number, kind: INTEGER;        (* from the tag *)
+    event: Event;                 (* Contents: the head of the field, with before kept up to date *)
+    packed: BOOLEAN; packedEnd: INTEGER;
+    depth: INTEGER;
+    frames: ARRAY MaxDepth + 1 OF Frame      (* LIMITS.md#deepest-nesting *)
+  END;
+
+(** The limits of a Reader that was never touched. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN S.Defaults(limits)
+END Defaults;
+
+PROCEDURE Start(VAR r: Reader; limits: Limits; delimited: BOOLEAN): INTEGER;
+VAR fresh: Reader; status: INTEGER;
+BEGIN
+  status := InvalidRange;
+  IF S.Valid(limits) THEN
+    fresh.limits := limits; fresh.limited := TRUE; fresh.delimited := delimited; r := fresh; status := Ok
+  END
+RETURN status
+END Start;
+
+(** Start afresh. All input is one message. InvalidRange if a limit is out of range, and then r is
+   unchanged. *)
+PROCEDURE Reset*(VAR r: Reader; limits: Limits): INTEGER;
+RETURN Start(r, limits, FALSE)
+END Reset;
+
+(** Start afresh, for any number of messages with their length in front of each. Each one begins with
+   StartMessage and ends with EndMessage. *)
+PROCEDURE ResetDelimited*(VAR r: Reader; limits: Limits): INTEGER;
+RETURN Start(r, limits, TRUE)
+END ResetDelimited;
+
+(** The offset of the failure, counted over all input, or -1. *)
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+VAR at: INTEGER;
+BEGIN IF r.failure = Ok THEN at := -1 ELSE at := r.errorAt END
+RETURN at
+END ErrorAt;
+
+(** Input bytes taken so far. *)
+PROCEDURE Offset*(r: Reader): INTEGER;
+RETURN r.consumed
+END Offset;
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER): INTEGER;
+BEGIN r.failure := status; r.errorAt := at
+RETURN status
+END Fail;
+
+(* Messages and groups inside the message. *)
+PROCEDURE Depth(r: Reader): INTEGER;
+RETURN r.depth - ORD(r.delimited & (r.depth > 0))
+END Depth;
+
+(* Where the innermost thing with a known end ends. *)
+PROCEDURE Bound(r: Reader): INTEGER;
+VAR end: INTEGER;
+BEGIN
+  IF r.packed THEN end := r.packedEnd ELSIF r.depth > 0 THEN end := r.frames[r.depth - 1].end ELSE end := Unbounded END
+RETURN end
+END Bound;
+
+PROCEDURE Push(VAR r: Reader; number, end: INTEGER; group: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (Depth(r) = r.limits.depth) & ~(r.delimited & (r.depth = 0)) THEN status := Fail(r, TooDeep, r.at)
+  ELSE
+    r.frames[r.depth].number := number; r.frames[r.depth].end := end; r.frames[r.depth].group := group;
+    INC(r.depth); status := Ok
+  END
+RETURN status
+END Push;
+
+(* No field, packed number or length has begun. *)
+PROCEDURE Between(r: Reader): BOOLEAN;
+RETURN (r.varint.count = 0) & ((r.phase = Tag) OR (r.phase = Value) & (r.packed OR r.delimited & (r.depth = 0)))
+END Between;
+
+(* A message or packed numbers end here. A group ends only with its own tag. *)
+PROCEDURE AtEnd(r: Reader): BOOLEAN;
+VAR end: BOOLEAN;
+BEGIN
+  end := Between(r) & (r.consumed = Bound(r));
+  IF end & ~r.packed THEN end := ~r.frames[r.depth - 1].group END
+RETURN end
+END AtEnd;
+
+(* Take the bytes of one tag, value or length. *)
+PROCEDURE TakeWord(VAR r: Reader; fixed: INTEGER; src: ARRAY OF BYTE; VAR input: B.Range): INTEGER;
+VAR b, status: INTEGER;
+BEGIN
+  REPEAT
+    IF r.consumed = Bound(r) THEN status := Fail(r, Corrupt, r.at)
+    ELSIF input.count = 0 THEN status := NeedInput
+    ELSIF ~r.delimited & (r.consumed >= r.limits.size) THEN status := Fail(r, TooLarge, r.at)
+    ELSE
+      b := src[input.start]; INC(input.start); DEC(input.count); INC(r.consumed);
+      IF fixed = 0 THEN
+        status := W.Feed(r.varint, b); IF status = Corrupt THEN status := Fail(r, Corrupt, r.at) END
+      ELSE
+        r.varint.word := ORD(BITS(r.varint.word) + BITS(LSL(b, 8 * r.varint.count))); INC(r.varint.count);
+        IF r.varint.count = fixed THEN status := Ok ELSE status := NeedInput END
+      END
+    END
+  UNTIL (status # NeedInput) OR (input.count = 0) & (r.consumed # Bound(r))
+RETURN status
+END TakeWord;
+
+(* A tag is complete. *)
+PROCEDURE DoneTag(VAR r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok; r.number := r.varint.word DIV 8; r.kind := r.varint.word MOD 8;
+  IF (r.number < 1) OR (r.number > S.MaxNumber) OR (r.kind > Fixed32) THEN status := Fail(r, Corrupt, r.at)
+  ELSE r.varint.word := 0; r.varint.count := 0; r.phase := Value
+  END
+RETURN status
+END DoneTag;
+
+(* Check the size that was announced for contents that start here. *)
+PROCEDURE CheckSize(VAR r: Reader; size: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (size < 0) OR (size > MaxSize) THEN status := Fail(r, Corrupt, r.at)
+  ELSIF size > Bound(r) - r.consumed THEN status := Fail(r, Corrupt, r.at)
+  ELSIF r.delimited & (r.depth = 0) & (size > r.limits.size) THEN status := Fail(r, TooLarge, r.at)
+  ELSIF ~r.delimited & (size > r.limits.size - r.consumed) THEN status := Fail(r, TooLarge, r.at)
+  ELSE status := Ok
+  END
+RETURN status
+END CheckSize;
+
+(* A whole field, or all of it but its contents, has been taken. *)
+PROCEDURE DoneValue(VAR r: Reader; VAR e: Event): INTEGER;
+VAR status, word: INTEGER;
+BEGIN
+  status := Ok; word := r.varint.word; r.varint.word := 0; r.varint.count := 0;
+  e.kind := r.kind; e.number := r.number; e.offset := r.at; e.depth := Depth(r);
+  CASE r.kind OF
+    Varint, Fixed32, Fixed64: e.word := U.FromWord(word); IF ~r.packed THEN r.phase := Tag END
+  | Length:
+      status := CheckSize(r, word); e.size := word; r.event := e; r.phase := Contents
+  | StartMessage:
+      status := CheckSize(r, word); e.size := word; r.phase := Tag;
+      IF status = Ok THEN status := Push(r, 0, r.consumed + word, FALSE) END
+  | StartGroup: r.phase := Tag; status := Push(r, r.number, Bound(r), TRUE)
+  | EndGroup:
+      r.phase := Tag;
+      IF r.depth = 0 THEN status := Fail(r, Corrupt, r.at)
+      ELSIF ~r.frames[r.depth - 1].group OR (r.frames[r.depth - 1].number # r.number) THEN status := Fail(r, Corrupt, r.at)
+      ELSE DEC(r.depth); e.depth := Depth(r)
+      END
+  END
+RETURN status
+END DoneValue;
+
+PROCEDURE Close(VAR r: Reader; VAR event: Event);
+VAR e: Event;
+BEGIN
+  e.offset := r.consumed;
+  IF r.packed THEN
+    e.kind := EndPacked; e.number := r.number; e.depth := Depth(r); r.packed := FALSE; r.phase := Tag
+  ELSE
+    DEC(r.depth); e.kind := EndMessage; e.number := r.frames[r.depth].number; e.depth := Depth(r)
+  END;
+  event := e
+END Close;
+
+(* Give the next piece of the contents that r.event describes. *)
+PROCEDURE Piece(VAR r: Reader; VAR input: B.Range; VAR event: Event): INTEGER;
+VAR e: Event; status: INTEGER;
+BEGIN
+  e := r.event; e.kind := Data; status := Ok;
+  e.part.start := input.start; e.part.count := e.size - e.before;
+  IF e.part.count > input.count THEN e.part.count := input.count END;
+  e.last := e.before + e.part.count = e.size;
+  IF (e.part.count = 0) & ~e.last THEN status := NeedInput
+  ELSE
+    INC(input.start, e.part.count); DEC(input.count, e.part.count); INC(r.consumed, e.part.count);
+    r.event.before := e.before + e.part.count; event := e;
+    IF e.last THEN r.phase := Tag END
+  END
+RETURN status
+END Piece;
+
+(** Read one event from the unread part of src that input describes, and move input past what was used.
+   NeedInput: all of input was used and the next event is not complete. Offer more, or call Finish.
+   event changes only on Ok. After Truncated, Corrupt, TooDeep or TooLarge the reader has failed: ErrorAt says where, and
+   every call gives the same status until Reset. *)
+PROCEDURE Next*(VAR r: Reader; src: ARRAY OF BYTE; VAR input: B.Range; VAR event: Event): INTEGER;
+VAR e: Event; status, fixed: INTEGER;
+BEGIN
+  IF r.failure # Ok THEN status := r.failure
+  ELSIF ~B.ValidRange(LEN(src), input.start, input.count) THEN status := InvalidRange
+  ELSIF r.phase = Contents THEN status := Piece(r, input, event)
+  ELSIF AtEnd(r) THEN Close(r, event); status := Ok
+  ELSE
+    IF ~r.limited THEN S.Defaults(r.limits); r.limited := TRUE END;
+    status := Ok;
+    IF Between(r) THEN r.at := r.consumed END;
+    IF r.phase = Tag THEN
+      IF r.delimited & (r.depth = 0) THEN r.kind := StartMessage; r.number := 0; r.phase := Value
+      ELSE status := TakeWord(r, 0, src, input); IF status = Ok THEN status := DoneTag(r) END
+      END
+    END;
+    IF status = Ok THEN
+      IF (r.kind # StartGroup) & (r.kind # EndGroup) THEN
+        fixed := 0; IF r.kind = Fixed32 THEN fixed := 4 ELSIF r.kind = Fixed64 THEN fixed := 8 END;
+        status := TakeWord(r, fixed, src, input)
+      END;
+      IF status = Ok THEN status := DoneValue(r, e) END;
+      IF status = Ok THEN event := e END
+    END
+  END
+RETURN status
+END Next;
+
+(* The last event was Length, and nothing was done with its contents yet. *)
+PROCEDURE AtContents(r: Reader): BOOLEAN;
+RETURN (r.failure = Ok) & (r.phase = Contents) & (r.event.before = 0)
+END AtContents;
+
+(** Read the contents of the Length field that Next just gave as a message. Its fields follow with a
+   depth of one more, and then EndMessage. InvalidState if there is no such field. *)
+PROCEDURE Enter*(VAR r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.failure # Ok THEN status := r.failure
+  ELSIF ~AtContents(r) THEN status := InvalidState
+  ELSE r.phase := Tag; status := Push(r, r.event.number, r.consumed + r.event.size, FALSE)
+  END
+RETURN status
+END Enter;
+
+(** Read the contents of the Length field that Next just gave as packed numbers. kind is Varint, Fixed32
+   or Fixed64. An event of that kind with the number of the field follows for each, then EndPacked. *)
+PROCEDURE EnterPacked*(VAR r: Reader; kind: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.failure # Ok THEN status := r.failure
+  ELSIF (kind # Varint) & (kind # Fixed32) & (kind # Fixed64) THEN status := InvalidRange
+  ELSIF ~AtContents(r) THEN status := InvalidState
+  ELSE
+    r.phase := Value; r.kind := kind; r.packed := TRUE; r.packedEnd := r.consumed + r.event.size; status := Ok
+  END
+RETURN status
+END EnterPacked;
+
+(** For input that can seek: count what is left of the contents as read, without seeing it. The next
+   byte that you offer must be the one at Offset(r). If your input ends before that offset, it was cut off: the reader cannot
+   see that, so check it yourself. InvalidState if the reader is not in contents. *)
+PROCEDURE Jump*(VAR r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.failure # Ok THEN status := r.failure
+  ELSIF r.phase # Contents THEN status := InvalidState
+  ELSE INC(r.consumed, r.event.size - r.event.before); r.phase := Tag; status := Ok
+  END
+RETURN status
+END Jump;
+
+(** Say that there is no more input, after Next gave NeedInput. Ok if it ended between two fields of the
+   message itself, or between two delimited messages. Truncated if it ended inside something, and then
+   the reader has failed. InvalidState if Next still has an event to give. *)
+PROCEDURE Finish*(VAR r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.failure # Ok THEN status := r.failure
+  ELSIF AtEnd(r) OR (r.phase = Contents) & (r.event.size = 0) THEN status := InvalidState
+  ELSIF Between(r) & (r.depth = 0) & ~r.packed THEN status := Ok
+  ELSE status := Fail(r, Truncated, r.consumed)
+  END
+RETURN status
+END Finish;
+
+(* ---- What a number means. The field in the .proto file says which call fits. ---- *)
+
+PROCEDURE Convert(e: Event; type: INTEGER; VAR x: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF e.kind = W.KindOf(type) THEN x := W.Decode(type, U.ToWord(e.word)); status := Ok ELSE status := WrongType END
+RETURN status
+END Convert;
+
+(** The number as an int32. Only the low 32 bits of the number count. *)
+PROCEDURE AsInt32*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.Int32, x)
+END AsInt32;
+
+(** The number as an int64. WrongType if e is no Varint. *)
+PROCEDURE AsInt64*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.Int64, x)
+END AsInt64;
+
+(** The number as a uint32: 0 .. 4294967295. Only the low 32 bits of the number count. *)
+PROCEDURE AsUInt32*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.UInt32, x)
+END AsUInt32;
+
+(** The number as a uint64. WrongType if e is no Varint. *)
+PROCEDURE AsUInt64*(e: Event; VAR x: UINT64): INTEGER;
+VAR bits, status: INTEGER;
+BEGIN status := Convert(e, W.UInt64, bits); IF status = Ok THEN x := U.FromWord(bits) END
+RETURN status
+END AsUInt64;
+
+(** The number as a sint32. Only the low 32 bits of the number count. *)
+PROCEDURE AsSInt32*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.SInt32, x)
+END AsSInt32;
+
+(** The number as a sint64. WrongType if e is no Varint. *)
+PROCEDURE AsSInt64*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.SInt64, x)
+END AsSInt64;
+
+(** The number as a bool: any number but 0 is TRUE. WrongType if e is no Varint. *)
+PROCEDURE AsBool*(e: Event; VAR x: BOOLEAN): INTEGER;
+VAR bits, status: INTEGER;
+BEGIN status := Convert(e, W.Bool, bits); IF status = Ok THEN x := bits = 1 END
+RETURN status
+END AsBool;
+
+(** The number as an enum, in the same way as an int32. It need not be one that you know. *)
+PROCEDURE AsEnum*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.Enum, x)
+END AsEnum;
+
+(** The number as a fixed32: 0 .. 4294967295. WrongType if e is no Fixed32. *)
+PROCEDURE AsFixed32*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.Fixed32, x)
+END AsFixed32;
+
+(** The number as a fixed64. WrongType if e is no Fixed64. *)
+PROCEDURE AsFixed64*(e: Event; VAR x: UINT64): INTEGER;
+VAR bits, status: INTEGER;
+BEGIN status := Convert(e, W.Fixed64, bits); IF status = Ok THEN x := U.FromWord(bits) END
+RETURN status
+END AsFixed64;
+
+(** The number as a sfixed32. WrongType if e is no Fixed32. *)
+PROCEDURE AsSFixed32*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.SFixed32, x)
+END AsSFixed32;
+
+(** The number as a sfixed64. WrongType if e is no Fixed64. *)
+PROCEDURE AsSFixed64*(e: Event; VAR x: INTEGER): INTEGER;
+RETURN Convert(e, W.SFixed64, x)
+END AsSFixed64;
+
+(** The number as a float, as the REAL with the same value. WrongType if e is no Fixed32. *)
+PROCEDURE AsFloat*(e: Event; VAR x: REAL): INTEGER;
+VAR bits, status: INTEGER;
+BEGIN status := Convert(e, W.Float, bits); IF status = Ok THEN x := W.BitsReal(bits) END
+RETURN status
+END AsFloat;
+
+(** The number as a double. WrongType if e is no Fixed64. *)
+PROCEDURE AsDouble*(e: Event; VAR x: REAL): INTEGER;
+VAR bits, status: INTEGER;
+BEGIN status := Convert(e, W.Double, bits); IF status = Ok THEN x := W.BitsReal(bits) END
+RETURN status
+END AsDouble;
+END Protobuf.Reader.

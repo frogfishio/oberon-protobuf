@@ -1,0 +1,393 @@
+MODULE Main;
+(* The event reader and the writer, without a heap. *)
+IMPORT SYSTEM, Cases, D := Dump, R := Protobuf.Reader, W := Protobuf.Writer, B := Bytes, U := Bits.U64;
+
+VAR c: D.Case; big: ARRAY 40000 OF BYTE;
+
+PROCEDURE Range(start, count: INTEGER; VAR part: B.Range);
+BEGIN part.start := start; part.count := count
+END Range;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c < 58 THEN n := c - 48 ELSE n := c - 87 END
+RETURN n
+END Digit;
+
+(* Put the bytes that a hexadecimal text names into dst. *)
+PROCEDURE Load(hex: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(hex) DIV 2 - 1 DO dst[i] := 16 * Digit(hex[2 * i]) + Digit(hex[2 * i + 1]) END
+END Load;
+
+(* The test message of tests/differential/src/Codec.ob: which fields are read as messages or as packed numbers. *)
+PROCEDURE Open(VAR r: R.Reader; number: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  CASE number OF
+    17, 37: status := R.Enter(r)
+  | 21 .. 28: status := R.EnterPacked(r, R.Varint)
+  | 29, 31, 33: status := R.EnterPacked(r, R.Fixed32)
+  | 30, 32, 34: status := R.EnterPacked(r, R.Fixed64)
+  ELSE status := R.Ok
+  END
+RETURN status
+END Open;
+
+(* Read limit bytes of c.data, first bytes first and then step at a time, and check the events against
+   c. If limit is not c.size, only check that the end is noticed. *)
+PROCEDURE Read(limit, first, step: INTEGER);
+VAR r: R.Reader; limits: R.Limits; e, old: R.Event; input: B.Range; chunk: ARRAY 2060 OF BYTE; line: D.Line;
+    status, at, n, i: INTEGER;
+BEGIN
+  IF c.delimited THEN R.Defaults(limits); ASSERT(R.ResetDelimited(r, limits) = R.Ok) END;
+  n := first; status := R.NeedInput;
+  WHILE (status = R.NeedInput) & (at < limit) DO
+    IF n > limit - at THEN n := limit - at END;
+    FOR i := 0 TO LEN(chunk) - 1 DO chunk[i] := 255 END;
+    ASSERT(B.Copy(c.data, at, n, chunk, 3)); Range(3, n, input); INC(at, n); n := step;
+    REPEAT
+      old := e; status := R.Next(r, chunk, input, e);
+      IF status = R.Ok THEN
+        ASSERT(R.Offset(r) = at - input.count); D.Event(line, chunk, e);
+        IF e.kind = R.Length THEN status := Open(r, e.number) END
+      ELSE ASSERT((e.kind = old.kind) & (e.offset = old.offset) & (e.part.start = old.part.start))
+      END
+    UNTIL status # R.Ok;
+    ASSERT((status # R.NeedInput) OR (input.count = 0))
+  END;
+  IF status = R.NeedInput THEN status := R.Finish(r) END;
+  IF limit = c.size THEN
+    ASSERT(status = c.status); ASSERT(D.Same(line, c.dump));
+    ASSERT(R.ErrorAt(r) = c.at)
+  ELSIF status = R.Truncated THEN ASSERT(R.ErrorAt(r) = limit)
+  ELSE ASSERT((status = R.Ok) OR (status = c.status) & (R.ErrorAt(r) = c.at))
+  END;
+  IF status # R.Ok THEN                            (* a failure stays *)
+    Range(0, 1, input);
+    ASSERT((R.Next(r, chunk, input, e) = status) & (R.Finish(r) = status) & (input.count = 1));
+    ASSERT((R.Enter(r) = status) & (R.EnterPacked(r, R.Varint) = status) & (R.Jump(r) = status))
+  END
+END Read;
+
+PROCEDURE AllCases;
+VAR at, i, k: INTEGER;
+BEGIN
+  FOR i := 1 TO Cases.Count DO
+    D.Next(at, c);
+    Read(c.size, 2048, 2048); Read(c.size, 1, 1); Read(c.size, 1, 3);
+    IF c.size <= 48 THEN
+      FOR k := 1 TO c.size - 1 DO Read(c.size, k, 2048); Read(k, 2048, 2048); Read(k, 1, 1) END
+    END
+  END;
+  ASSERT(at = LEN(Cases.All))
+END AllCases;
+
+(* ---- Calls in the wrong place, and limits ---- *)
+
+PROCEDURE Calls;
+VAR r, s: R.Reader; e: R.Event; input: B.Range; data: ARRAY 16 OF BYTE; limits: R.Limits; n: INTEGER; x: REAL; truth: BOOLEAN;
+    word: UINT64;
+
+  PROCEDURE Next(kind: INTEGER);
+  BEGIN ASSERT((R.Next(r, data, input, e) = R.Ok) & (e.kind = kind))
+  END Next;
+
+BEGIN
+  (* 1: "abc", 2: [1, 2], 3: 1.0 as a float *)
+  Load("0a03616263120201021d0000803f"::bytes, data);
+  Range(0, 17, input); ASSERT((R.Next(r, data, input, e) = R.InvalidRange) & (R.ErrorAt(r) = -1));
+  Range(0, 14, input);
+  ASSERT((R.Enter(r) = R.InvalidState) & (R.EnterPacked(r, R.Varint) = R.InvalidState) & (R.Jump(r) = R.InvalidState));
+  Next(R.Length); ASSERT((e.number = 1) & (e.size = 3) & (e.offset = 0) & (R.Offset(r) = 2));
+  ASSERT((R.EnterPacked(r, R.Length) = R.InvalidRange) & (R.EnterPacked(r, -1) = R.InvalidRange));
+  input.count := 1; Next(R.Data);
+  ASSERT((e.before = 0) & (e.part.start = 2) & (e.part.count = 1) & (e.size = 3) & ~e.last);
+  ASSERT((R.Enter(r) = R.InvalidState) & (R.EnterPacked(r, R.Varint) = R.InvalidState));     (* too late *)
+  ASSERT((R.Next(r, data, input, e) = R.NeedInput) & (e.kind = R.Data));
+  s := r; ASSERT((R.Finish(s) = R.Truncated) & (R.ErrorAt(s) = 3));
+  ASSERT((R.Jump(r) = R.Ok) & (R.Offset(r) = 5)); Range(5, 9, input);
+  Next(R.Length); ASSERT((e.number = 2) & (e.offset = 5) & (R.EnterPacked(r, R.Varint) = R.Ok));
+  Next(R.Varint); ASSERT((R.AsInt32(e, n) = R.Ok) & (n = 1) & (e.number = 2) & (R.Finish(r) = R.Truncated));
+  ASSERT((R.Next(r, data, input, e) = R.Truncated) & (e.kind = R.Varint));
+
+  R.Defaults(limits); ASSERT((limits.depth = 100) & (limits.size = 16777216) & (R.Reset(r, limits) = R.Ok)); Range(9, 5, input);
+  Next(R.Fixed32); ASSERT((R.AsFloat(e, x) = R.Ok) & (x = 1.0)); x := 7.5; n := 7; truth := TRUE; word := U.FromWord(9);
+  ASSERT((R.AsInt32(e, n) = R.WrongType) & (R.AsDouble(e, x) = R.WrongType) & (R.AsBool(e, truth) = R.WrongType) & (R.AsUInt64(e, word) = R.WrongType));
+  ASSERT((n = 7) & (x = 7.5) & truth & (word = U.FromWord(9)));
+  ASSERT((R.Finish(r) = R.Ok) & (R.Finish(r) = R.Ok) & (R.Next(r, data, input, e) = R.NeedInput));
+
+  limits.depth := -1; ASSERT((R.Reset(r, limits) = R.InvalidRange) & (R.Offset(r) = 5));
+  limits.depth := R.MaxDepth + 1; ASSERT((R.ResetDelimited(r, limits) = R.InvalidRange) & (R.Offset(r) = 5));
+  limits.depth := 0; limits.size := R.MaxSize + 1; ASSERT(R.Reset(r, limits) = R.InvalidRange);
+  limits.size := -1; ASSERT(R.Reset(r, limits) = R.InvalidRange)
+END Calls;
+
+PROCEDURE Limits;
+VAR src: ARRAY 600 OF BYTE; at: INTEGER;
+
+  (* Read count bytes of src, entering every Length field. *)
+  PROCEDURE Limited(delimited: BOOLEAN; depth, size, count: INTEGER): INTEGER;
+  VAR r: R.Reader; e: R.Event; limits: R.Limits; input: B.Range; status: INTEGER;
+  BEGIN
+    limits.depth := depth; limits.size := size;
+    IF delimited THEN ASSERT(R.ResetDelimited(r, limits) = R.Ok) ELSE ASSERT(R.Reset(r, limits) = R.Ok) END;
+    Range(0, count, input);
+    REPEAT
+      status := R.Next(r, src, input, e);
+      IF (status = R.Ok) & (e.kind = R.Length) THEN status := R.Enter(r) END
+    UNTIL status # R.Ok;
+    IF status = R.NeedInput THEN status := R.Finish(r) END; at := R.ErrorAt(r)
+  RETURN status
+  END Limited;
+
+  PROCEDURE Fill(deep: INTEGER);
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := 0 TO deep - 1 DO src[i] := 0BH; src[2 * deep - 1 - i] := 0CH END      (* groups with number 1 *)
+  END Fill;
+
+BEGIN
+  Fill(256); ASSERT(Limited(FALSE, 256, 512, 512) = R.Ok);
+  ASSERT((Limited(FALSE, 255, 512, 512) = R.TooDeep) & (at = 255));
+  ASSERT((Limited(FALSE, 0, 512, 512) = R.TooDeep) & (at = 0));
+  ASSERT((Limited(FALSE, 256, 511, 512) = R.TooLarge) & (at = 511));                (* also inside groups *)
+  Fill(257); ASSERT((Limited(FALSE, 256, 512, 514) = R.TooDeep) & (at = 256));
+
+  (* 08 05, a message with 08 05 *)
+  Load("080512020805"::bytes, src);
+  ASSERT((Limited(FALSE, 1, 6, 6) = R.Ok) & (at = -1)); ASSERT((Limited(FALSE, 0, 6, 6) = R.TooDeep) & (at = 2));
+  ASSERT((Limited(FALSE, 1, 5, 6) = R.TooLarge) & (at = 2));
+  ASSERT((Limited(FALSE, 1, 5, 4) = R.TooLarge) & (at = 2));                        (* before the contents arrive *)
+  ASSERT((Limited(FALSE, 1, 3, 6) = R.TooLarge) & (at = 2)); ASSERT((Limited(FALSE, 1, 2, 6) = R.TooLarge) & (at = 2));
+  ASSERT((Limited(FALSE, 1, 1, 6) = R.TooLarge) & (at = 0)); ASSERT((Limited(FALSE, 1, 0, 6) = R.TooLarge) & (at = 0));
+  ASSERT(Limited(FALSE, 0, 0, 0) = R.Ok);
+
+  (* The size is that of each message, without the length, and the message itself is not a level. *)
+  Load("0208050412020805"::bytes, src);
+  ASSERT((Limited(TRUE, 1, 4, 8) = R.Ok) & (at = -1)); ASSERT((Limited(TRUE, 1, 3, 8) = R.TooLarge) & (at = 3));
+  ASSERT((Limited(TRUE, 0, 4, 8) = R.TooDeep) & (at = 4)); ASSERT((Limited(TRUE, 1, 3, 4) = R.TooLarge) & (at = 3));
+  ASSERT((Limited(TRUE, 1, 4, 4) = R.Truncated) & (at = 4)); ASSERT((Limited(TRUE, 1, 4, 3) = R.Ok) & (at = -1));
+  src[0] := 0; ASSERT(Limited(TRUE, 0, 0, 1) = R.Ok);
+  Fill(256); FOR at := 511 TO 0 BY -1 DO src[at + 2] := src[at] END; src[0] := 80H; src[1] := 4;
+  ASSERT(Limited(TRUE, 256, 512, 514) = R.Ok); ASSERT((Limited(TRUE, 255, 512, 514) = R.TooDeep) & (at = 257))
+END Limits;
+
+(* Finish while Next still has something to give. *)
+PROCEDURE Unread;
+VAR r: R.Reader; e: R.Event; input: B.Range; data: ARRAY 8 OF BYTE;
+
+  PROCEDURE Next(kind: INTEGER);
+  BEGIN ASSERT(R.Next(r, data, input, e) = R.Ok); ASSERT(e.kind = kind)
+  END Next;
+
+BEGIN
+  Load("0a001200aa0100"::bytes, data); Range(0, 7, input);
+  Next(R.Length); ASSERT(R.Finish(r) = R.InvalidState); Next(R.Data); ASSERT(e.last & (e.part.count = 0) & (R.Finish(r) = R.Ok));
+  Next(R.Length); ASSERT(R.Enter(r) = R.Ok); ASSERT(R.Finish(r) = R.InvalidState); Next(R.EndMessage); ASSERT((e.number = 2) & (e.offset = 4));
+  Next(R.Length); ASSERT(R.EnterPacked(r, R.Fixed64) = R.Ok); ASSERT(R.Finish(r) = R.InvalidState); Next(R.EndPacked);
+  ASSERT((e.number = 21) & (e.offset = 7) & (R.Finish(r) = R.Ok))
+END Unread;
+
+(* ---- Writing ---- *)
+
+PROCEDURE Writing;
+VAR w: W.Writer; dst, want: ARRAY 48 OF BYTE; abc: ARRAY 8 OF BYTE; none: ARRAY 1 OF BYTE; used, i: INTEGER; part: B.Range;
+    inf: REAL;
+
+  PROCEDURE Clear;
+  VAR i: INTEGER;
+  BEGIN used := 0; FOR i := 0 TO LEN(dst) - 1 DO dst[i] := 77 END
+  END Clear;
+
+  (* The call wrote these bytes and nothing behind them. *)
+  PROCEDURE Wrote(status: INTEGER; hex: ARRAY OF BYTE);
+  VAR i: INTEGER;
+  BEGIN
+    ASSERT(status = W.Ok); ASSERT(used = LEN(hex) DIV 2); Load(hex, want);
+    FOR i := 0 TO used - 1 DO ASSERT(dst[i] = want[i]) END;
+    FOR i := used TO LEN(dst) - 1 DO ASSERT(dst[i] = 77) END;
+    Clear
+  END Wrote;
+
+  PROCEDURE Refused(status, want: INTEGER);
+  VAR i: INTEGER;
+  BEGIN ASSERT(status = want); ASSERT(used = 0); FOR i := 0 TO LEN(dst) - 1 DO ASSERT(dst[i] = 77) END
+  END Refused;
+
+  (* Field 300 with size bytes behind the tag in an array of exactly that size, and in every smaller one. *)
+  PROCEDURE Try(kind, size: INTEGER; VAR small: ARRAY OF BYTE);
+  VAR used, status, i: INTEGER;
+  BEGIN
+    FOR i := 0 TO LEN(small) - 1 DO small[i] := 77 END;
+    IF kind = 0 THEN status := W.WriteInt32(small, used, 300, -1)
+    ELSIF kind = 1 THEN status := W.WriteDouble(small, used, 300, 1.0)
+    ELSIF kind = 2 THEN status := W.WriteFloat(small, used, 300, 1.0)
+    ELSIF kind = 3 THEN status := W.WriteString(small, used, 300, abc, part)
+    ELSE status := W.WriteHead(small, used, 300, 200)
+    END;
+    IF LEN(small) = size THEN ASSERT(status = W.Ok); ASSERT(used = size)
+    ELSE
+      ASSERT(status = W.NoSpace); ASSERT(used = 0);
+      FOR i := 0 TO LEN(small) - 1 DO ASSERT(small[i] = 77) END
+    END
+  END Try;
+
+  PROCEDURE Tight(kind, size: INTEGER);
+  VAR a1: ARRAY 1 OF BYTE; a2: ARRAY 2 OF BYTE; a4: ARRAY 4 OF BYTE; a5: ARRAY 5 OF BYTE; a6: ARRAY 6 OF BYTE;
+      a9: ARRAY 9 OF BYTE; a10: ARRAY 10 OF BYTE; a11: ARRAY 11 OF BYTE; a12: ARRAY 12 OF BYTE;
+      a3: ARRAY 3 OF BYTE;
+  BEGIN
+    IF size >= 1 THEN Try(kind, size, a1) END; IF size >= 2 THEN Try(kind, size, a2) END; IF size >= 3 THEN Try(kind, size, a3) END; IF size >= 4 THEN Try(kind, size, a4) END;
+    IF size >= 5 THEN Try(kind, size, a5) END; IF size >= 6 THEN Try(kind, size, a6) END; IF size >= 9 THEN Try(kind, size, a9) END; IF size >= 10 THEN Try(kind, size, a10) END;
+    IF size >= 11 THEN Try(kind, size, a11) END; IF size >= 12 THEN Try(kind, size, a12) END
+  END Tight;
+
+BEGIN
+  Clear; Load("616263ff"::bytes, abc); Range(0, 3, part);
+  (* From the encoding guide: field 1 is 150, and field 2 is the string "testing". *)
+  Wrote(W.WriteInt32(dst, used, 1, 150), "089601"::bytes);
+  Range(0, 7, part); Wrote(W.WriteString(dst, used, 2, "testing"::bytes, part), "120774657374696e67"::bytes);
+
+  (* Both ends of every type. The guide gives the zigzag table: -1 is 1, 1 is 2, 2147483647 is 4294967294
+     and -2147483648 is 4294967295. *)
+  Wrote(W.WriteInt32(dst, used, 1, -2147483648), "0880808080f8ffffffff01"::bytes);
+  Wrote(W.WriteInt32(dst, used, 1, 2147483647), "08ffffffff07"::bytes);
+  Refused(W.WriteInt32(dst, used, 1, 2147483648), W.Overflow); Refused(W.WriteInt32(dst, used, 1, -2147483649), W.Overflow);
+  Wrote(W.WriteEnum(dst, used, 1, -1), "08ffffffffffffffffff01"::bytes); Refused(W.WriteEnum(dst, used, 1, 2147483648), W.Overflow);
+  Wrote(W.WriteInt64(dst, used, 1, -1), "08ffffffffffffffffff01"::bytes); Wrote(W.WriteInt64(dst, used, 1, 0), "0800"::bytes);
+  Wrote(W.WriteUInt32(dst, used, 1, 4294967295), "08ffffffff0f"::bytes);
+  Refused(W.WriteUInt32(dst, used, 1, 4294967296), W.Overflow); Refused(W.WriteUInt32(dst, used, 1, -1), W.Overflow);
+  Wrote(W.WriteUInt64(dst, used, 1, U.FromWord(-1)), "08ffffffffffffffffff01"::bytes);
+  Wrote(W.WriteSInt32(dst, used, 1, -1), "0801"::bytes); Wrote(W.WriteSInt32(dst, used, 1, 1), "0802"::bytes);
+  Wrote(W.WriteSInt32(dst, used, 1, 2147483647), "08feffffff0f"::bytes); Wrote(W.WriteSInt32(dst, used, 1, -2147483648), "08ffffffff0f"::bytes);
+  Refused(W.WriteSInt32(dst, used, 1, 2147483648), W.Overflow); Refused(W.WriteSInt32(dst, used, 1, -2147483649), W.Overflow);
+  Wrote(W.WriteSInt64(dst, used, 1, -9223372036854775807 - 1), "08ffffffffffffffffff01"::bytes);
+  Wrote(W.WriteSInt64(dst, used, 1, 9223372036854775807), "08feffffffffffffffff01"::bytes);
+  Wrote(W.WriteBool(dst, used, 1, TRUE), "0801"::bytes); Wrote(W.WriteBool(dst, used, 1, FALSE), "0800"::bytes);
+  Wrote(W.WriteFixed32(dst, used, 1, 4294967295), "0dffffffff"::bytes);
+  Refused(W.WriteFixed32(dst, used, 1, 4294967296), W.Overflow); Refused(W.WriteFixed32(dst, used, 1, -1), W.Overflow);
+  Wrote(W.WriteSFixed32(dst, used, 1, -2), "0dfeffffff"::bytes); Refused(W.WriteSFixed32(dst, used, 1, 2147483648), W.Overflow);
+  Wrote(W.WriteFixed64(dst, used, 1, U.FromWord(-2)), "09feffffffffffffff"::bytes);
+  Wrote(W.WriteSFixed64(dst, used, 1, -2), "09feffffffffffffff"::bytes);
+  Wrote(W.WriteFloat(dst, used, 1, -2.0), "0d000000c0"::bytes); Wrote(W.WriteDouble(dst, used, 1, -2.0), "0900000000000000c0"::bytes);
+  Refused(W.WriteFloat(dst, used, 1, 1.0E39), W.Overflow);
+  inf := SYSTEM.VAL(REAL, U.FromWord(7FF0000000000000H)); Wrote(W.WriteFloat(dst, used, 1, inf), "0d0000807f"::bytes);
+
+  (* The same without a tag. *)
+  Wrote(W.AddInt32(dst, used, 300), "ac02"::bytes); Wrote(W.AddInt64(dst, used, -1), "ffffffffffffffffff01"::bytes);
+  Wrote(W.AddUInt32(dst, used, 5), "05"::bytes); Wrote(W.AddUInt64(dst, used, U.FromWord(5)), "05"::bytes); Wrote(W.AddSInt32(dst, used, -3), "05"::bytes);
+  Wrote(W.AddSInt64(dst, used, -3), "05"::bytes); Wrote(W.AddBool(dst, used, TRUE), "01"::bytes); Wrote(W.AddEnum(dst, used, 5), "05"::bytes);
+  Wrote(W.AddFixed32(dst, used, 5), "05000000"::bytes); Wrote(W.AddSFixed32(dst, used, -1), "ffffffff"::bytes);
+  Wrote(W.AddFixed64(dst, used, U.FromWord(5)), "0500000000000000"::bytes); Wrote(W.AddSFixed64(dst, used, -1), "ffffffffffffffff"::bytes);
+  Wrote(W.AddFloat(dst, used, 1.0), "0000803f"::bytes); Wrote(W.AddDouble(dst, used, 1.0), "000000000000f03f"::bytes);
+  Refused(W.AddInt32(dst, used, 2147483648), W.Overflow);
+
+  (* Field numbers, sizes and places. *)
+  Wrote(W.WriteBool(dst, used, W.MaxNumber, TRUE), "f8ffffff0f01"::bytes);
+  Refused(W.WriteBool(dst, used, W.MaxNumber + 1, TRUE), W.InvalidRange); Refused(W.WriteBool(dst, used, 0, TRUE), W.InvalidRange);
+  Refused(W.WriteHead(dst, used, 0, 1), W.InvalidRange); Refused(W.WriteHead(dst, used, 1, -1), W.InvalidRange);
+  Wrote(W.WriteHead(dst, used, 1, W.MaxSize), "0affffffff07"::bytes); Refused(W.WriteHead(dst, used, 1, W.MaxSize + 1), W.TooLarge);
+  used := -1; ASSERT((W.WriteBool(dst, used, 1, TRUE) = W.InvalidRange) & (used = -1));
+  used := LEN(dst) + 1; ASSERT((W.AddBool(dst, used, TRUE) = W.InvalidRange) & (used = LEN(dst) + 1)); used := 0;
+  Range(0, 4, part); Refused(W.WriteString(dst, used, 1, abc, part), W.InvalidUTF8); Wrote(W.WriteBytes(dst, used, 1, abc, part), "0a04616263ff"::bytes);
+  Range(0, 9, part); Refused(W.WriteString(dst, used, 1, abc, part), W.InvalidRange); Refused(W.WriteBytes(dst, used, 1, abc, part), W.InvalidRange);
+  Range(0, 0, part); Wrote(W.WriteString(dst, used, 1, abc, part), "0a00"::bytes); Range(0, 3, part);
+  Tight(0, 12); Tight(1, 10); Tight(2, 6); Tight(3, 6); Tight(4, 4);
+
+  (* Nested contents. *)
+  ASSERT((W.End(w, dst, used) = W.InvalidState) & (W.Finish(w) = W.Ok));
+  ASSERT(W.Begin(w, dst, used, 3) = W.Ok); ASSERT(W.WriteInt32(dst, used, 1, 150) = W.Ok); ASSERT(W.Finish(w) = W.InvalidState);
+  ASSERT(W.Begin(w, dst, used, 4) = W.Ok); ASSERT(W.AddInt32(dst, used, 3) = W.Ok); ASSERT(W.AddInt32(dst, used, 270) = W.Ok);
+  ASSERT(W.End(w, dst, used) = W.Ok); Wrote(W.End(w, dst, used), "1a080896012203038e02"::bytes); ASSERT(W.Finish(w) = W.Ok);
+  ASSERT(W.BeginDelimited(w, dst, used) = W.Ok); ASSERT(W.WriteBool(dst, used, 1, TRUE) = W.Ok); Wrote(W.End(w, dst, used), "020801"::bytes);
+  ASSERT(W.WriteBool(dst, used, 1, TRUE) = W.Ok); ASSERT(W.Begin(w, dst, used, 3) = W.Ok); used := 2;
+  ASSERT((W.End(w, dst, used) = W.InvalidState) & (used = 2)); W.Reset(w); ASSERT(W.Finish(w) = W.Ok); Clear;
+  Refused(W.Begin(w, dst, used, 0), W.InvalidRange); used := -1;
+  ASSERT((W.BeginDelimited(w, dst, used) = W.InvalidRange) & (W.Finish(w) = W.Ok)); used := 0;
+  ASSERT((W.Begin(w, none, used, 16) = W.NoSpace) & (used = 0) & (W.Finish(w) = W.Ok));
+  ASSERT((W.Begin(w, none, used, 15) = W.Ok) & (used = 1) & (W.End(w, none, used) = W.NoSpace) & (used = 1)); W.Reset(w);
+  used := 0; FOR i := 1 TO W.MaxDepth DO ASSERT(W.BeginDelimited(w, dst, used) = W.Ok) END;
+  ASSERT((W.Begin(w, dst, used, 1) = W.TooDeep) & (W.BeginDelimited(w, dst, used) = W.TooDeep) & (used = 0))
+END Writing;
+
+(* Lengths that need more bytes: the contents move to make room. *)
+PROCEDURE Lengths;
+VAR w: W.Writer; r: R.Reader; limits: R.Limits; e: R.Event; input: B.Range; used, size, i: INTEGER;
+BEGIN
+  R.Defaults(limits);
+  FOR size := 126 TO 16385 DO
+    IF (size <= 129) OR (size >= 16382) THEN
+      used := 0; ASSERT(W.Begin(w, big, used, 1) = W.Ok);
+      FOR i := 1 TO size DO ASSERT(W.AddUInt32(big, used, i MOD 128) = W.Ok) END;
+      ASSERT((W.End(w, big, used) = W.Ok) & (used = size + 2 + ORD(size > 127) + ORD(size > 16383)));
+      ASSERT(R.Reset(r, limits) = R.Ok); Range(0, used, input);
+      ASSERT((R.Next(r, big, input, e) = R.Ok) & (e.size = size)); ASSERT(R.EnterPacked(r, R.Varint) = R.Ok);
+      FOR i := 1 TO size DO ASSERT((R.Next(r, big, input, e) = R.Ok) & (e.word = U.FromWord(i MOD 128))) END;
+      ASSERT((R.Next(r, big, input, e) = R.Ok) & (e.kind = R.EndPacked) & (R.Finish(r) = R.Ok))
+    END
+  END
+END Lengths;
+
+(* src and dst are one array: the bytes are taken as they were, wherever the field goes. *)
+PROCEDURE Aliased;
+VAR data: ARRAY 24 OF BYTE; used, from, count, to, i: INTEGER; part: B.Range;
+BEGIN
+  FOR from := 0 TO 12 DO
+    FOR to := 0 TO 12 DO
+      FOR count := 0 TO 8 DO
+        FOR i := 0 TO 23 DO data[i] := 65 + i END; Range(from, count, part); used := to;
+        ASSERT((W.WriteString(data, used, 1, data, part) = W.Ok) & (used = to + 2 + count)); ASSERT((data[to] = 0AH) & (data[to + 1] = count));
+        FOR i := 0 TO count - 1 DO ASSERT(data[to + 2 + i] = 65 + from + i) END;
+        FOR i := 0 TO 23 DO ASSERT((i >= to) & (i < used) OR (data[i] = 65 + i)) END
+      END
+    END
+  END
+END Aliased;
+
+(* Every type refuses what it cannot hold, at both ends, and an element that does not fit into dst. *)
+PROCEDURE Elements;
+VAR dst: ARRAY 20 OF BYTE; type, used, size, i: INTEGER;
+
+  PROCEDURE One(type, x: INTEGER): INTEGER;
+  VAR status: INTEGER;
+  BEGIN
+    CASE type OF
+      0: status := W.AddInt32(dst, used, x)
+    | 1: status := W.AddEnum(dst, used, x)
+    | 2: status := W.AddSInt32(dst, used, x)
+    | 3: status := W.AddSFixed32(dst, used, x)
+    | 4: status := W.AddUInt32(dst, used, x)
+    | 5: status := W.AddFixed32(dst, used, x)
+    | 6: status := W.AddInt64(dst, used, x)
+    | 7: status := W.AddSInt64(dst, used, x)
+    | 8: status := W.AddSFixed64(dst, used, x)
+    | 9: status := W.AddUInt64(dst, used, U.FromWord(x))
+    | 10: status := W.AddFixed64(dst, used, U.FromWord(x))
+    | 11: status := W.AddBool(dst, used, x # 0)
+    | 12: status := W.AddFloat(dst, used, FLT(x))
+    | 13: status := W.AddDouble(dst, used, FLT(x))
+    END
+  RETURN status
+  END One;
+
+  PROCEDURE Ends(type, least, largest: INTEGER);
+  BEGIN
+    used := 0; ASSERT(One(type, least) = W.Ok); used := 0; ASSERT(One(type, largest) = W.Ok); used := 0;
+    ASSERT((One(type, least - 1) = W.Overflow) & (One(type, largest + 1) = W.Overflow) & (used = 0))
+  END Ends;
+
+BEGIN
+  FOR type := 0 TO 3 DO Ends(type, -2147483648, 2147483647) END; FOR type := 4 TO 5 DO Ends(type, 0, 4294967295) END;
+  FOR type := 0 TO 13 DO
+    used := 0; ASSERT(One(type, 1000) = W.Ok); size := used;
+    used := 20 - size; ASSERT((One(type, 1000) = W.Ok) & (used = 20));                      (* it just fits *)
+    FOR i := 0 TO 19 DO dst[i] := 77 END; used := 21 - size;
+    ASSERT((One(type, 1000) = W.NoSpace) & (used = 21 - size)); FOR i := 0 TO 19 DO ASSERT(dst[i] = 77) END
+  END
+END Elements;
+
+PROCEDURE main(): INTEGER;
+BEGIN Calls; Limits; Unread; Writing; Aliased; Elements; Lengths; AllCases
+RETURN 0 END main;
+END Main.

@@ -1,0 +1,28 @@
+MODULE Main;
+(* Count the logins in a message { uint32 logins = 1; ... } of which only field 1 is known here. *)
+IMPORT P := Protobuf, C := IO.Console, Text;
+
+PROCEDURE CountLogin(old: BYTES; VAR new: BYTES): INTEGER;
+VAR m, field: P.Message; b: P.Builder; logins, at, number, status: INTEGER;
+BEGIN
+  status := P.Parse(old, m, at);
+  IF status = P.Ok THEN status := P.GetUInt32(m, 1, logins) END;
+  IF status = P.Ok THEN
+    P.PutUInt32(b, 1, logins + 1); at := 0;
+    WHILE P.NextField(m, at, number, field) DO IF number # 1 THEN P.PutFields(b, field) END END;
+    status := P.Finish(b, new)
+  END
+RETURN status
+END CountLogin;
+
+PROCEDURE main(): INTEGER;
+VAR b: P.Builder; data: BYTES; m: P.Message; text: STRING; logins, at, status, ignored: INTEGER;
+BEGIN
+  P.PutUInt32(b, 1, 6); P.PutString(b, 1000, "from a newer program"); status := P.Finish(b, data);
+  IF status = P.Ok THEN status := CountLogin(data, data) END;
+  IF status = P.Ok THEN status := P.Parse(data, m, at) END;
+  IF status = P.Ok THEN status := P.GetUInt32(m, 1, logins) END;
+  IF status = P.Ok THEN status := P.GetString(m, 1000, text) END;
+  IF status = P.Ok THEN ignored := C.PrintLine(Text.FromInt(logins) + ", " + text) ELSE ignored := C.PrintLine(P.Describe(status)) END
+RETURN status END main;
+END Main.

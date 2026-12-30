@@ -1,0 +1,352 @@
+(*! Do you have the message as BYTES, or a heap to build it on? Then the Put calls of module Protobuf are easier. *)
+(** Writes fields into arrays of yours, always in the shortest form. It allocates nothing and keeps no reference to the arrays.
+
+    Every call appends to dst from index used on and moves used, or fails and changes nothing. After NoSpace, use what is
+    there, set used to 0 and call again, unless Begin is open. number is the field number, 1 .. MaxNumber. *)
+MODULE Protobuf.Writer;
+IMPORT S := Protobuf.Internal.Status, W := Protobuf.Internal.Wire, B := Bytes, UTF8 := Text.UTF8, U := Bits.U64;
+
+CONST
+  (** It worked. *)
+  Ok* = S.Ok;
+  (** A field number, a size, used or a range is outside its bounds. *)
+  InvalidRange* = S.InvalidRange;
+  (** End without Begin, or used was moved back behind the last Begin. Finish: something has not ended. *)
+  InvalidState* = S.InvalidState;
+  (** dst is too small for the whole field. Nothing was written. *)
+  NoSpace* = S.NoSpace;
+  (** WriteString: the bytes are not UTF-8. *)
+  InvalidUTF8* = S.InvalidUTF8;
+  (** Begin: MaxDepth contents are open already. *)
+  TooDeep* = S.TooDeep;
+  (** The contents have more than MaxSize bytes. *)
+  TooLarge* = S.TooLarge;
+  (** The type of the field cannot hold the number. *)
+  Overflow* = S.Overflow;
+  (** The largest field number. *)
+  MaxNumber* = S.MaxNumber;
+  (** How many contents can be open at a time. *)
+  MaxDepth* = S.MaxDepth;
+  (** The largest size of contents that protobuf allows. *)
+  MaxSize* = S.MaxSize;
+
+TYPE
+  (** The contents that Begin opened and End has not closed. A new one is ready. *)
+  Writer* = RECORD
+    depth: INTEGER;
+    starts: ARRAY MaxDepth OF INTEGER        (* where the contents start in dst: LIMITS.md#deepest-nesting *)
+  END;
+
+(** Forget everything that Begin opened. A new Writer is ready without it. *)
+PROCEDURE Reset*(VAR w: Writer);
+BEGIN w.depth := 0
+END Reset;
+
+PROCEDURE TagWord(number, kind: INTEGER): INTEGER;
+RETURN 8 * number + kind
+END TagWord;
+
+(* Ok if number is legal and dst has room for bytes more. *)
+PROCEDURE Room(dst: ARRAY OF BYTE; used, number, bytes: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (number < 1) OR (number > MaxNumber) OR (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF bytes > LEN(dst) - used THEN status := NoSpace
+  ELSE status := Ok
+  END
+RETURN status
+END Room;
+
+(* Append a scalar of a type of Protobuf.Internal.Wire. x is as Wire.Decode gives it. *)
+PROCEDURE Write(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, type, x: INTEGER): INTEGER;
+VAR status, kind, word, tag: INTEGER;
+BEGIN
+  status := W.Encode(type, x, word); kind := W.KindOf(type);
+  IF (number < 1) OR (number > MaxNumber) THEN status := InvalidRange END;
+  IF status = Ok THEN
+    tag := TagWord(number, kind);
+    status := Room(dst, used, number, W.Size(S.Varint, tag) + W.Size(kind, word))
+  END;
+  IF status = Ok THEN W.Put(dst, used, S.Varint, tag); W.Put(dst, used, kind, word) END
+RETURN status
+END Write;
+
+(* The same without a tag, as an element of a packed field. *)
+PROCEDURE Add(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; type, x: INTEGER): INTEGER;
+VAR status, kind, word: INTEGER;
+BEGIN
+  status := W.Encode(type, x, word); kind := W.KindOf(type);
+  IF status = Ok THEN status := Room(dst, used, 1, W.Size(kind, word)) END;
+  IF status = Ok THEN W.Put(dst, used, kind, word) END
+RETURN status
+END Add;
+
+(* ---- Contents ---- *)
+
+(* The bytes of the head of a field with size bytes of contents, if number and size are legal and dst has room for the
+   head and more. *)
+PROCEDURE HeadRoom(dst: ARRAY OF BYTE; used, number, size, more: INTEGER; VAR head: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (number < 1) OR (number > MaxNumber) OR (size < 0) THEN status := InvalidRange
+  ELSIF size > MaxSize THEN status := TooLarge
+  ELSE
+    head := W.Size(S.Varint, TagWord(number, S.Length)) + W.Size(S.Varint, size);
+    status := Room(dst, used, number, head + more)
+  END
+RETURN status
+END HeadRoom;
+
+PROCEDURE PutHead(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, size: INTEGER);
+BEGIN W.Put(dst, used, S.Varint, TagWord(number, S.Length)); W.Put(dst, used, S.Varint, size)
+END PutHead;
+
+(** Append the head of a field with size bytes of contents. Append the contents yourself, in as many steps as
+    you like. TooLarge above MaxSize. *)
+PROCEDURE WriteHead*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, size: INTEGER): INTEGER;
+VAR status, head: INTEGER;
+BEGIN
+  status := HeadRoom(dst, used, number, size, 0, head);
+  IF status = Ok THEN PutHead(dst, used, number, size) END
+RETURN status
+END WriteHead;
+
+(** Append a bytes field with the bytes part of src. They may also be a nested message or packed numbers that are encoded
+    already. src may be dst, and part may overlap the place that is written to: the bytes are taken as they were
+    before. *)
+PROCEDURE WriteBytes*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER;
+                      src: ARRAY OF BYTE; part: B.Range): INTEGER;
+VAR status, head, from, to, count, i: INTEGER;
+BEGIN
+  from := part.start; count := part.count;
+  IF ~B.ValidRange(LEN(src), from, count) THEN status := InvalidRange
+  ELSE status := HeadRoom(dst, used, number, count, count, head)
+  END;
+  IF status = Ok THEN
+    (* The contents go first, and in the direction that is right if src is dst. *)
+    to := used + head;
+    IF to > from THEN FOR i := count - 1 TO 0 BY -1 DO dst[to + i] := src[from + i] END
+    ELSE FOR i := 0 TO count - 1 DO dst[to + i] := src[from + i] END
+    END;
+    PutHead(dst, used, number, count); used := to + count
+  END
+RETURN status
+END WriteBytes;
+
+(** Append a string field. InvalidUTF8 if part is not UTF-8. src may be dst, as for WriteBytes. *)
+PROCEDURE WriteString*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER;
+                       src: ARRAY OF BYTE; part: B.Range): INTEGER;
+VAR status, at: INTEGER;
+BEGIN
+  IF ~B.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF UTF8.Validate(src, part, at) # UTF8.Ok THEN status := InvalidUTF8
+  ELSE status := WriteBytes(dst, used, number, src, part)
+  END
+RETURN status
+END WriteString;
+
+(* ---- Nested contents, built in place ---- *)
+
+PROCEDURE Open(VAR w: Writer; used: INTEGER): INTEGER;
+BEGIN w.starts[w.depth] := used; INC(w.depth)
+RETURN Ok
+END Open;
+
+(** Start a field whose contents follow: the fields of a nested message with the Write calls, or packed
+   numbers with the Add calls. Then call End. All of it must fit in dst, because the length goes in
+   front when it is known. *)
+PROCEDURE Begin*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER): INTEGER;
+VAR status, tag: INTEGER;
+BEGIN
+  status := Room(dst, used, number, 0);
+  IF (status = Ok) & (w.depth = MaxDepth) THEN status := TooDeep END;
+  IF status = Ok THEN
+    tag := TagWord(number, S.Length); status := Room(dst, used, number, W.Size(S.Varint, tag));
+    IF status = Ok THEN W.Put(dst, used, S.Varint, tag); status := Open(w, used) END
+  END
+RETURN status
+END Begin;
+
+(** Start a message that gets its length in front, for a stream of messages. Close it with End. *)
+PROCEDURE BeginDelimited*(VAR w: Writer; dst: ARRAY OF BYTE; used: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Room(dst, used, 1, 0);
+  IF (status = Ok) & (w.depth = MaxDepth) THEN status := TooDeep END;
+  IF status = Ok THEN status := Open(w, used) END
+RETURN status
+END BeginDelimited;
+
+(** Close what the last Begin opened, and put its length in front of the contents. NoSpace if there is
+   no room for that. InvalidState if nothing is open, or used is less than it was after Begin. *)
+PROCEDURE End*(VAR w: Writer; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status, start, size, extra: INTEGER;
+BEGIN
+  status := Room(dst, used, 1, 0);
+  IF status = Ok THEN
+    IF w.depth = 0 THEN status := InvalidState
+    ELSE
+      start := w.starts[w.depth - 1]; size := used - start; extra := W.Size(S.Varint, size);
+      IF size < 0 THEN status := InvalidState
+      ELSIF size > MaxSize THEN status := TooLarge
+      ELSIF extra > LEN(dst) - used THEN status := NoSpace
+      ELSE
+        ASSERT(B.Move(dst, start, size, start + extra)); W.Put(dst, start, S.Varint, size);
+        INC(used, extra); DEC(w.depth)
+      END
+    END
+  END
+RETURN status
+END End;
+
+(** Ok if everything that was begun has ended, and InvalidState otherwise. *)
+PROCEDURE Finish*(w: Writer): INTEGER;
+VAR status: INTEGER;
+BEGIN IF w.depth = 0 THEN status := Ok ELSE status := InvalidState END
+RETURN status
+END Finish;
+
+(* ---- Fields with one number. Overflow if the type cannot hold x. ---- *)
+
+(** Append an int32 field. Overflow if x needs more than 32 bits. A negative number takes ten bytes, as protobuf prescribes. *)
+PROCEDURE WriteInt32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.Int32, x)
+END WriteInt32;
+
+(** Append an int64 field. *)
+PROCEDURE WriteInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.Int64, x)
+END WriteInt64;
+
+(** Append a uint32 field. Overflow if x is outside 0 .. 4294967295. *)
+PROCEDURE WriteUInt32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.UInt32, x)
+END WriteUInt32;
+
+(** Append a uint64 field. *)
+PROCEDURE WriteUInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER; x: UINT64): INTEGER;
+RETURN Write(dst, used, number, W.UInt64, U.ToWord(x))
+END WriteUInt64;
+
+(** Append a sint32 field. Overflow if x needs more than 32 bits. *)
+PROCEDURE WriteSInt32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.SInt32, x)
+END WriteSInt32;
+
+(** Append a sint64 field. *)
+PROCEDURE WriteSInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.SInt64, x)
+END WriteSInt64;
+
+(** Append a bool field. *)
+PROCEDURE WriteBool*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER; x: BOOLEAN): INTEGER;
+RETURN Write(dst, used, number, W.Bool, ORD(x))
+END WriteBool;
+
+(** Append an enum field: the number of its value. Overflow if x needs more than 32 bits. *)
+PROCEDURE WriteEnum*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.Enum, x)
+END WriteEnum;
+
+(** Append a fixed32 field. Overflow if x is outside 0 .. 4294967295. *)
+PROCEDURE WriteFixed32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.Fixed32, x)
+END WriteFixed32;
+
+(** Append a fixed64 field. *)
+PROCEDURE WriteFixed64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER; x: UINT64): INTEGER;
+RETURN Write(dst, used, number, W.Fixed64, U.ToWord(x))
+END WriteFixed64;
+
+(** Append a sfixed32 field. Overflow if x needs more than 32 bits. *)
+PROCEDURE WriteSFixed32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.SFixed32, x)
+END WriteSFixed32;
+
+(** Append a sfixed64 field. *)
+PROCEDURE WriteSFixed64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number, x: INTEGER): INTEGER;
+RETURN Write(dst, used, number, W.SFixed64, x)
+END WriteSFixed64;
+
+(** Append a float field: the nearest float. Overflow if x is finite and beyond the largest float. *)
+PROCEDURE WriteFloat*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER; x: REAL): INTEGER;
+RETURN Write(dst, used, number, W.Float, W.RealBits(x))
+END WriteFloat;
+
+(** Append a double field. *)
+PROCEDURE WriteDouble*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; number: INTEGER; x: REAL): INTEGER;
+RETURN Write(dst, used, number, W.Double, W.RealBits(x))
+END WriteDouble;
+
+(* ---- Elements of a packed field, after Begin ---- *)
+
+(** An element of a packed int32 field, without a tag. Overflow if x needs more than 32 bits. *)
+PROCEDURE AddInt32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.Int32, x)
+END AddInt32;
+
+(** An element of a packed int64 field, without a tag. *)
+PROCEDURE AddInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.Int64, x)
+END AddInt64;
+
+(** An element of a packed uint32 field, without a tag. Overflow if x is outside 0 .. 4294967295. *)
+PROCEDURE AddUInt32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.UInt32, x)
+END AddUInt32;
+
+(** An element of a packed uint64 field, without a tag. *)
+PROCEDURE AddUInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: UINT64): INTEGER;
+RETURN Add(dst, used, W.UInt64, U.ToWord(x))
+END AddUInt64;
+
+(** An element of a packed sint32 field, without a tag. Overflow if x needs more than 32 bits. *)
+PROCEDURE AddSInt32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.SInt32, x)
+END AddSInt32;
+
+(** An element of a packed sint64 field, without a tag. *)
+PROCEDURE AddSInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.SInt64, x)
+END AddSInt64;
+
+(** An element of a packed bool field, without a tag. *)
+PROCEDURE AddBool*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: BOOLEAN): INTEGER;
+RETURN Add(dst, used, W.Bool, ORD(x))
+END AddBool;
+
+(** An element of a packed enum field, without a tag. Overflow if x needs more than 32 bits. *)
+PROCEDURE AddEnum*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.Enum, x)
+END AddEnum;
+
+(** An element of a packed fixed32 field, without a tag. Overflow if x is outside 0 .. 4294967295. *)
+PROCEDURE AddFixed32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.Fixed32, x)
+END AddFixed32;
+
+(** An element of a packed fixed64 field, without a tag. *)
+PROCEDURE AddFixed64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: UINT64): INTEGER;
+RETURN Add(dst, used, W.Fixed64, U.ToWord(x))
+END AddFixed64;
+
+(** An element of a packed sfixed32 field, without a tag. Overflow if x needs more than 32 bits. *)
+PROCEDURE AddSFixed32*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.SFixed32, x)
+END AddSFixed32;
+
+(** An element of a packed sfixed64 field, without a tag. *)
+PROCEDURE AddSFixed64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: INTEGER): INTEGER;
+RETURN Add(dst, used, W.SFixed64, x)
+END AddSFixed64;
+
+(** An element of a packed float field, without a tag: the nearest float. Overflow if x is finite and beyond the largest. *)
+PROCEDURE AddFloat*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: REAL): INTEGER;
+RETURN Add(dst, used, W.Float, W.RealBits(x))
+END AddFloat;
+
+(** An element of a packed double field, without a tag. *)
+PROCEDURE AddDouble*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; x: REAL): INTEGER;
+RETURN Add(dst, used, W.Double, W.RealBits(x))
+END AddDouble;
+END Protobuf.Writer.

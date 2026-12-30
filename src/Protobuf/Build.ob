@@ -1,0 +1,304 @@
+MODULE Protobuf;
+(* Building a message. The calls have no status: the builder keeps the first failure, and Finish
+   returns it. Numbers and lengths always get their shortest form, and the fields keep the order of the
+   calls. *)
+IMPORT W := Protobuf.Internal.Wire, Out := Protobuf.Writer, Texts := Text, M := Bytes.Managed, U := Bits.U64;
+
+CONST MaxHead = 20;                    (* a tag and a number: LIMITS.md#fixed-by-the-standard *)
+
+(** Forget everything and be ready for a new message. A fresh Builder is ready too. *)
+PROCEDURE Reset*(VAR b: Builder);
+VAR fresh: Builder;
+BEGIN b := fresh
+END Reset;
+
+(* The numbers of the messages that are open, from the outside in. *)
+PROCEDURE Open(b: Builder): STRING;
+VAR path: STRING; i: INTEGER;
+BEGIN
+  FOR i := 1 TO b.depth DO IF i > 1 THEN path := path + "." END; path := path + Texts.FromInt(b.levels[i].number) END
+RETURN path
+END Open;
+
+(* Keep the first failure, and that it was in field number. *)
+PROCEDURE Fail(VAR b: Builder; status, number: INTEGER);
+BEGIN
+  IF (b.failure = Ok) & (status # Ok) THEN
+    b.failure := status; b.failedField := Open(b);
+    IF b.depth > 0 THEN b.failedField := b.failedField + "." END; b.failedField := b.failedField + Texts.FromInt(number)
+  END
+END Fail;
+
+(* Append what a call of Protobuf.Writer put into head, and then contents. *)
+PROCEDURE Attach(VAR b: Builder; number, status: INTEGER; head: ARRAY OF BYTE; used: INTEGER; contents: BYTES);
+VAR start: BYTES;
+BEGIN
+  Fail(b, status, number);
+  IF b.failure = Ok THEN
+    ASSERT(M.Freeze(head, used, start) = M.Ok);
+    b.levels[b.depth].data := Surrender(b.levels[b.depth].data) + (start + contents)
+  END
+END Attach;
+
+(* ---- Fields with one number. For a repeated field that is not packed, call once for each element.
+   Overflow if the type cannot hold x, and InvalidRange if number is outside 1 .. MaxNumber. ---- *)
+
+(** Append an int32 field. A negative number takes ten bytes, as protobuf prescribes; sint32 takes fewer. *)
+PROCEDURE PutInt32*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteInt32(head, n, number, x), head, n, none)
+END PutInt32;
+
+(** Append an int64 field. *)
+PROCEDURE PutInt64*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteInt64(head, n, number, x), head, n, none)
+END PutInt64;
+
+(** Append a uint32 field: 0 .. 4294967295. *)
+PROCEDURE PutUInt32*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteUInt32(head, n, number, x), head, n, none)
+END PutUInt32;
+
+(** PutUInt64FromInt is easier for an INTEGER. *)
+PROCEDURE PutUInt64*(VAR b: Builder; number: INTEGER; x: UINT64);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteUInt64(head, n, number, x), head, n, none)
+END PutUInt64;
+
+(** Append a sint32 field. *)
+PROCEDURE PutSInt32*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteSInt32(head, n, number, x), head, n, none)
+END PutSInt32;
+
+(** Append a sint64 field. *)
+PROCEDURE PutSInt64*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteSInt64(head, n, number, x), head, n, none)
+END PutSInt64;
+
+(** Append a bool field. *)
+PROCEDURE PutBool*(VAR b: Builder; number: INTEGER; x: BOOLEAN);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteBool(head, n, number, x), head, n, none)
+END PutBool;
+
+(** Append an enum field: the number of its value, in the range of int32. *)
+PROCEDURE PutEnum*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteEnum(head, n, number, x), head, n, none)
+END PutEnum;
+
+(** Append a fixed32 field: 0 .. 4294967295. *)
+PROCEDURE PutFixed32*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteFixed32(head, n, number, x), head, n, none)
+END PutFixed32;
+
+(** Append a fixed64 field, all of it. PutFixed64FromInt is easier for an INTEGER. *)
+PROCEDURE PutFixed64*(VAR b: Builder; number: INTEGER; x: UINT64);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteFixed64(head, n, number, x), head, n, none)
+END PutFixed64;
+
+(** Append a sfixed32 field. *)
+PROCEDURE PutSFixed32*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteSFixed32(head, n, number, x), head, n, none)
+END PutSFixed32;
+
+(** Append a sfixed64 field. *)
+PROCEDURE PutSFixed64*(VAR b: Builder; number, x: INTEGER);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteSFixed64(head, n, number, x), head, n, none)
+END PutSFixed64;
+
+(** Append a float field: the nearest float. Overflow if x is finite and beyond the largest float. *)
+PROCEDURE PutFloat*(VAR b: Builder; number: INTEGER; x: REAL);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteFloat(head, n, number, x), head, n, none)
+END PutFloat;
+
+(** Append a double field. *)
+PROCEDURE PutDouble*(VAR b: Builder; number: INTEGER; x: REAL);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER; none: BYTES;
+BEGIN Attach(b, number, Out.WriteDouble(head, n, number, x), head, n, none)
+END PutDouble;
+
+(** Append a uint64 field. Overflow if x is negative. *)
+PROCEDURE PutUInt64FromInt*(VAR b: Builder; number, x: INTEGER);
+BEGIN IF x < 0 THEN Fail(b, Overflow, number) END; PutUInt64(b, number, U.FromWord(x))
+END PutUInt64FromInt;
+
+(** Append a fixed64 field. Overflow if x is negative. *)
+PROCEDURE PutFixed64FromInt*(VAR b: Builder; number, x: INTEGER);
+BEGIN IF x < 0 THEN Fail(b, Overflow, number) END; PutFixed64(b, number, U.FromWord(x))
+END PutFixed64FromInt;
+
+(* ---- Fields with contents ---- *)
+
+(** Append a bytes field. Also a message or packed numbers that are encoded already. *)
+PROCEDURE PutBytes*(VAR b: Builder; number: INTEGER; x: BYTES);
+VAR head: ARRAY MaxHead OF BYTE; n: INTEGER;
+BEGIN Attach(b, number, Out.WriteHead(head, n, number, LEN(x)), head, n, x)
+END PutBytes;
+
+(** Append a string field. *)
+PROCEDURE PutString*(VAR b: Builder; number: INTEGER; x: STRING);
+BEGIN PutBytes(b, number, Texts.Encode(x))
+END PutString;
+
+(** A message that was read, as a nested one. Its bytes are copied unchanged. *)
+PROCEDURE PutMessage*(VAR b: Builder; number: INTEGER; m: Message);
+BEGIN PutBytes(b, number, m.wire)
+END PutMessage;
+
+(** All fields of m, copied unchanged. With a field from NextField this keeps a field that you do not
+   know. *)
+PROCEDURE PutFields*(VAR b: Builder; m: Message);
+VAR none: ARRAY 1 OF BYTE;
+BEGIN Attach(b, 0, Ok, none, 0, m.wire)
+END PutFields;
+
+(** The fields that follow belong to a nested message, until EndMessage. For a map, use one nested message
+   for each entry, with the fields Key and Value. *)
+PROCEDURE BeginMessage*(VAR b: Builder; number: INTEGER);
+VAR fresh: Level;
+BEGIN
+  IF (number < 1) OR (number > MaxNumber) THEN Fail(b, InvalidRange, number) ELSIF b.depth = MaxDepth THEN Fail(b, TooDeep, number) END;
+  IF b.failure = Ok THEN INC(b.depth); fresh.number := number; b.levels[b.depth] := fresh END
+END BeginMessage;
+
+(** End the message that the last BeginMessage began. Finish gives InvalidState if there was none. *)
+PROCEDURE EndMessage*(VAR b: Builder);
+VAR contents: BYTES;
+BEGIN
+  IF (b.depth = 0) & (b.failure = Ok) THEN b.failure := InvalidState; b.failedField := "" END;
+  IF b.failure = Ok THEN
+    contents := Surrender(b.levels[b.depth].data); DEC(b.depth);
+    PutBytes(b, b.levels[b.depth + 1].number, contents)
+  END
+END EndMessage;
+
+(* ---- Packed repeated fields: all elements of a list in one field. An empty list puts nothing. ---- *)
+
+PROCEDURE PutList(VAR b: Builder; number, type: INTEGER; list: List);
+VAR block: ARRAY 512 OF BYTE; (* LIMITS.md#blocks-for-copying *) used, i, word, kind, status: INTEGER; contents, piece: BYTES;
+BEGIN
+  IF (number < 1) OR (number > MaxNumber) THEN Fail(b, InvalidRange, number) END;
+  kind := W.KindOf(type); status := Ok;
+  WHILE (i < Count(list)) & (status = Ok) DO
+    status := W.Encode(type, Item(list, i), word); INC(i);
+    IF status = Ok THEN
+      IF used > LEN(block) - W.MaxVarint THEN
+        ASSERT(M.Freeze(block, used, piece) = M.Ok); contents := Surrender(contents) + piece; used := 0
+      END;
+      W.Put(block, used, kind, word)
+    END
+  END;
+  Fail(b, status, number);
+  IF Count(list) > 0 THEN
+    ASSERT(M.Freeze(block, used, piece) = M.Ok); PutBytes(b, number, Surrender(contents) + piece)
+  END
+END PutList;
+
+(** A repeated int32 field, packed. An empty list puts nothing, and Overflow means that the type cannot hold an element. *)
+PROCEDURE PutInt32s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.Int32, list)
+END PutInt32s;
+
+(** A repeated int64 field, packed. *)
+PROCEDURE PutInt64s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.Int64, list)
+END PutInt64s;
+
+(** A repeated uint32 field, packed. Overflow if an element is outside 0 .. 4294967295. *)
+PROCEDURE PutUInt32s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.UInt32, list)
+END PutUInt32s;
+
+(** A repeated uint64 field, packed. *)
+PROCEDURE PutUInt64s*(VAR b: Builder; number: INTEGER; list: Words);
+BEGIN PutList(b, number, W.UInt64, list)
+END PutUInt64s;
+
+(** A repeated sint32 field, packed. Overflow if an element needs more than 32 bits. *)
+PROCEDURE PutSInt32s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.SInt32, list)
+END PutSInt32s;
+
+(** A repeated sint64 field, packed. *)
+PROCEDURE PutSInt64s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.SInt64, list)
+END PutSInt64s;
+
+(** A repeated bool field, packed. *)
+PROCEDURE PutBools*(VAR b: Builder; number: INTEGER; list: Bools);
+BEGIN PutList(b, number, W.Bool, list)
+END PutBools;
+
+(** A repeated enum field, packed. Overflow if an element needs more than 32 bits. *)
+PROCEDURE PutEnums*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.Enum, list)
+END PutEnums;
+
+(** A repeated fixed32 field, packed. Overflow if an element is outside 0 .. 4294967295. *)
+PROCEDURE PutFixed32s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.Fixed32, list)
+END PutFixed32s;
+
+(** A repeated fixed64 field, packed. *)
+PROCEDURE PutFixed64s*(VAR b: Builder; number: INTEGER; list: Words);
+BEGIN PutList(b, number, W.Fixed64, list)
+END PutFixed64s;
+
+(** A repeated sfixed32 field, packed. Overflow if an element needs more than 32 bits. *)
+PROCEDURE PutSFixed32s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.SFixed32, list)
+END PutSFixed32s;
+
+(** A repeated sfixed64 field, packed. *)
+PROCEDURE PutSFixed64s*(VAR b: Builder; number: INTEGER; list: Ints);
+BEGIN PutList(b, number, W.SFixed64, list)
+END PutSFixed64s;
+
+(** A repeated float field, packed. Each element becomes the nearest float. Overflow if a finite one is beyond the largest. *)
+PROCEDURE PutFloats*(VAR b: Builder; number: INTEGER; list: Reals);
+BEGIN PutList(b, number, W.Float, list)
+END PutFloats;
+
+(** A repeated double field, packed. *)
+PROCEDURE PutDoubles*(VAR b: Builder; number: INTEGER; list: Reals);
+BEGIN PutList(b, number, W.Double, list)
+END PutDoubles;
+
+(* ---- The result ---- *)
+
+(** Take the message and empty the builder, whatever the result. message changes only on Ok. A message
+    without fields is legal, and has no bytes. Otherwise the status is the first mistake, and FailedField says
+    where it was:
+    InvalidRange: a field number is outside 1 .. MaxNumber.
+    Overflow: the type of a field cannot hold the number.
+    InvalidState: BeginMessage and EndMessage do not pair up.
+    TooDeep, TooLarge: more than MaxDepth messages inside each other, or more than MaxSize bytes. *)
+PROCEDURE Finish*(VAR b: Builder; VAR message: BYTES): INTEGER;
+VAR status: INTEGER; field: STRING;
+BEGIN
+  status := b.failure; IF status # Ok THEN field := b.failedField END;
+  IF (status = Ok) & (b.depth # 0) THEN status := InvalidState; field := Open(b)
+  ELSIF (status = Ok) & (LEN(b.levels[0].data) > MaxSize) THEN status := TooLarge
+  END;
+  IF status = Ok THEN message := b.levels[0].data END;
+  Reset(b); b.failedField := field
+RETURN status
+END Finish;
+
+(** Where the mistake was that Finish gave, as field numbers from the outside in: "3.2" is field 2 in the message of
+    field 3. For InvalidState it names the messages that have not ended. Empty if no field is to blame, after Ok,
+    and after Reset. *)
+PROCEDURE FailedField*(b: Builder): STRING;
+RETURN b.failedField
+END FailedField;
+END Protobuf.

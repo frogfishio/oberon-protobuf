@@ -1,0 +1,182 @@
+MODULE Protobuf;
+(* From bytes to a checked Message, and the walk over its fields. All reading goes through
+   Protobuf.Reader. *)
+IMPORT S := Protobuf.Internal.Status, R := Protobuf.Reader, W := Protobuf.Writer, B := Bytes, M := Bytes.Managed;
+
+TYPE
+  (* Reads data from base on. *)
+  Cursor = RECORD
+    r: R.Reader; data: BYTES; base, load: INTEGER;
+    chunk: ARRAY 256 OF BYTE; input: B.Range      (* LIMITS.md#blocks-for-copying *)
+  END;
+
+(* Hand over the only reference, so that appending can extend the value in place. *)
+PROCEDURE Surrender(VAR value: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := value; value := empty
+RETURN result
+END Surrender;
+
+(* A part of data as a value of its own. *)
+PROCEDURE Slice(data: BYTES; start, count: INTEGER): BYTES;
+VAR chunk: ARRAY 4096 OF BYTE; (* LIMITS.md#blocks-for-copying *) part: B.Range; result, piece: BYTES;
+BEGIN
+  IF count = LEN(data) THEN result := data
+  ELSE
+    WHILE count > 0 DO
+      part.start := start; part.count := count;
+      IF count > LEN(chunk) THEN part.count := LEN(chunk) END;
+      ASSERT(M.CopyFrom(data, part, chunk, 0)); ASSERT(M.Freeze(chunk, part.count, piece) = M.Ok);
+      result := Surrender(result) + piece;
+      start := start + part.count; count := count - part.count
+    END
+  END
+RETURN result
+END Slice;
+
+(* The next event. Done at the end of the data, and Truncated if that is inside something. A Length
+   event leaves its contents to the caller: Pass, R.Enter or R.EnterPacked must follow. *)
+PROCEDURE Step(VAR c: Cursor; VAR e: R.Event): INTEGER;
+VAR from: B.Range; status: INTEGER;
+BEGIN
+  status := R.Next(c.r, c.chunk, c.input, e);
+  WHILE status = R.NeedInput DO
+    from.start := c.base + R.Offset(c.r); from.count := LEN(c.data) - from.start;
+    IF from.count <= 0 THEN
+      status := R.Finish(c.r);
+      IF (status = Ok) & (from.count < 0) THEN status := Truncated ELSIF status = Ok THEN status := Done END
+    ELSE
+      (* Small steps first: a tiny message must not copy a whole chunk. LIMITS.md#blocks-for-copying *)
+      IF c.load = 0 THEN c.load := 32 ELSIF c.load < LEN(c.chunk) THEN c.load := 2 * c.load END;
+      IF from.count > c.load THEN from.count := c.load END;
+      ASSERT(M.CopyFrom(c.data, from, c.chunk, 0)); c.input.start := 0; c.input.count := from.count;
+      status := R.Next(c.r, c.chunk, c.input, e)
+    END
+  END;
+  (* The reader does not notice when Pass went beyond the end. *)
+  IF (status = Ok) & (c.base + R.Offset(c.r) > LEN(c.data)) THEN status := Truncated END
+RETURN status
+END Step;
+
+(* Pass over the contents of a Length event, and do nothing after any other. The data after them must
+   be loaded anew. *)
+PROCEDURE Pass(VAR c: Cursor; e: R.Event);
+BEGIN
+  IF e.kind = R.Length THEN
+    IF e.size <= c.input.count THEN INC(c.input.start, e.size); DEC(c.input.count, e.size)
+    ELSE c.input.count := 0
+    END;
+    ASSERT(R.Jump(c.r) = Ok)
+  END
+END Pass;
+
+(* Absolute offset of a failure. A field may announce more than there is, but nothing is wrong behind
+   the end. *)
+PROCEDURE Where(c: Cursor; status: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  IF status = Truncated THEN at := LEN(c.data) ELSIF R.ErrorAt(c.r) < 0 THEN at := -1 ELSE at := c.base + R.ErrorAt(c.r) END
+RETURN at
+END Where;
+
+(* ---- Whole messages ---- *)
+
+(** As Parse, with your own limits. InvalidRange if one of them is out of range. *)
+PROCEDURE ParseWithin*(message: BYTES; limits: Limits; VAR value: Message; VAR errorAt: INTEGER): INTEGER;
+VAR c: Cursor; e: R.Event; m: Message; status: INTEGER;
+BEGIN
+  c.data := message; status := R.Reset(c.r, limits);
+  WHILE status = Ok DO status := Step(c, e); IF status = Ok THEN Pass(c, e) END END;
+  errorAt := Where(c, status);
+  IF status = Done THEN m.wire := message; m.limits := limits; value := m; status := Ok END
+RETURN status
+END ParseWithin;
+
+(** Read a message that is all of the given bytes. On failure value is unchanged and errorAt is the
+   offset of the field that is wrong. On Ok errorAt is -1. Nested messages are not looked into here,
+   because the wire format does not say which fields they are. GetMessage checks them. *)
+PROCEDURE Parse*(message: BYTES; VAR value: Message; VAR errorAt: INTEGER): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseWithin(message, limits, value, errorAt)
+END Parse;
+
+(** The fields of a message, as they were sent. *)
+PROCEDURE Encoded*(m: Message): BYTES;
+RETURN m.wire
+END Encoded;
+
+(* ---- Streams of messages, each with its length as a varint in front ---- *)
+
+(** The message with its length in front. Join any number of these, or write them to one file. *)
+PROCEDURE Delimited*(message: BYTES): BYTES;
+VAR head: ARRAY 10 OF BYTE; (* LIMITS.md#fixed-by-the-standard *) used: INTEGER; length: BYTES;
+BEGIN
+  ASSERT(W.AddInt64(head, used, LEN(message)) = Ok); ASSERT(M.Freeze(head, used, length) = M.Ok)
+RETURN length + message
+END Delimited;
+
+(** As Next, with your own limits for each message. *)
+PROCEDURE NextWithin*(data: BYTES; limits: Limits; VAR at: INTEGER; VAR value: Message; VAR errorAt: INTEGER): INTEGER;
+VAR c: Cursor; e: R.Event; m: Message; start, size, status: INTEGER;
+BEGIN
+  IF (at < 0) OR (at > LEN(data)) THEN status := InvalidRange; errorAt := -1
+  ELSE
+    c.data := data; c.base := at; status := R.ResetDelimited(c.r, limits);
+    IF status = Ok THEN status := Step(c, e) END;
+    IF status = Ok THEN
+      start := at + R.Offset(c.r); size := e.size;
+      REPEAT status := Step(c, e); IF status = Ok THEN Pass(c, e) END
+      UNTIL (status # Ok) OR (e.kind = R.EndMessage)
+    END;
+    errorAt := Where(c, status);
+    IF status = Ok THEN m.wire := Slice(data, start, size); m.limits := limits; value := m; at := start + size END
+  END
+RETURN status
+END NextWithin;
+
+(** Read the message at offset at of data, which has any number of messages with their length in front,
+   and move at past it. Done if at is the end of data. On failure at and value are unchanged, so after
+   Truncated the bytes from at on are the start of a message whose rest has not arrived. *)
+PROCEDURE Next*(data: BYTES; VAR at: INTEGER; VAR value: Message; VAR errorAt: INTEGER): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN NextWithin(data, limits, at, value, errorAt)
+END Next;
+
+(* ---- Walking the fields ---- *)
+
+(* Prepare to read the fields of m. *)
+PROCEDURE Begin(VAR c: Cursor; m: Message; base: INTEGER);
+VAR limits: Limits;
+BEGIN
+  c.data := m.wire; c.base := base; limits := m.limits; limits.depth := limits.depth - m.level;
+  ASSERT(R.Reset(c.r, limits) = Ok)
+END Begin;
+
+(** Give the field at offset at of m, whatever it is, and move at past it. Start with at = 0. FALSE at the
+   end. field is a message that has only this field: ask it with the Get calls, or copy it with
+   PutFields. Repeated fields come one by one, in the order in which they were sent. *)
+PROCEDURE NextField*(m: Message; VAR at, number: INTEGER; VAR field: Message): BOOLEAN;
+VAR c: Cursor; e: R.Event; status, first, size: INTEGER; one: Message;
+BEGIN
+  status := Done;
+  IF (at >= 0) & (at < LEN(m.wire)) THEN
+    Begin(c, m, at); status := Step(c, e);
+    IF status = Ok THEN
+      first := e.number;
+      IF e.kind = R.StartGroup THEN
+        REPEAT status := Step(c, e); IF status = Ok THEN Pass(c, e) END
+        UNTIL (status # Ok) OR (e.kind = R.EndGroup) & (e.depth = 0)
+      ELSE Pass(c, e)
+      END
+    END;
+    size := R.Offset(c.r);
+    IF size > LEN(m.wire) - at THEN status := Truncated END;       (* only if at was not the start of a field *)
+    IF status = Ok THEN
+      one := m; one.wire := Slice(m.wire, at, size); field := one; number := first; at := at + size
+    END
+  END
+RETURN status = Ok
+END NextField;
+END Protobuf.

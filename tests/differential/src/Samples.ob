@@ -1,0 +1,167 @@
+MODULE Samples;
+(* Seeded messages in every form that the wire format allows, and damaged ones. *)
+IMPORT C := Codec, T := Twister;
+
+CONST Words* = 23; Numbers = 9;
+
+VAR
+  rnd: T.State;
+  word*: ARRAY 32 OF INTEGER;      (* interesting words *)
+  strange: ARRAY Numbers OF INTEGER;     (* numbers that T does not have *)
+
+PROCEDURE Seed*(seed: INTEGER);
+BEGIN T.Seed(rnd, seed)
+END Seed;
+
+PROCEDURE Pick*(count: INTEGER): INTEGER;
+BEGIN RETURN T.Range(rnd, 0, count)
+END Pick;
+
+PROCEDURE Chance(part: REAL): BOOLEAN;
+BEGIN RETURN T.Fraction(rnd) < part
+END Chance;
+
+PROCEDURE RandomBytes*(VAR b: C.Buffer; count: INTEGER);
+VAR i, state: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO C.Put(b, T.NextByte(rnd, i, count - i, state)) END
+END RandomBytes;
+
+(* The varint that begins at place mark, made longer: size bytes in all. *)
+PROCEDURE Stretch*(VAR b: C.Buffer; mark, size: INTEGER);
+BEGIN
+  IF size > b.n - mark THEN b.at[b.n - 1] := b.at[b.n - 1] + 128; WHILE b.n - mark < size - 1 DO C.Put(b, 128) END; C.Put(b, 0) END
+END Stretch;
+
+(* n as a varint, in one of its legal lengths up to ten bytes. *)
+PROCEDURE Wide*(VAR b: C.Buffer; n: INTEGER);
+VAR mark: INTEGER;
+BEGIN mark := b.n; C.PutVarint(b, n); IF Chance(0.3) THEN Stretch(b, mark, T.Range(rnd, b.n - mark, 11)) END
+END Wide;
+
+PROCEDURE Head(VAR b: C.Buffer; number, kind: INTEGER);
+BEGIN Wide(b, 8 * number + kind)
+END Head;
+
+PROCEDURE AnyWord(kind: INTEGER): INTEGER;
+VAR n, low: INTEGER;
+BEGIN
+  IF Chance(0.5) THEN n := word[Pick(Words)] ELSE low := T.Bits(rnd, 32); n := low + LSL(T.Bits(rnd, 32), 32); n := C.Shift(n, Pick(64)) END;
+  IF Chance(0.1) THEN
+    CASE Pick(6) OF 0: n := 7F800000H | 1: n := 7FC00000H | 2: n := 7F800001H | 3: n := 1 | 4: n := 7FF0000000000000H | 5: n := 7FF0000000000001H END
+  END;
+  IF kind = C.Fixed32 THEN n := n MOD 100000000H END
+RETURN n
+END AnyWord;
+
+PROCEDURE PutNumber(VAR b: C.Buffer; kind: INTEGER);
+VAR n: INTEGER;
+BEGIN n := AnyWord(kind); IF kind = C.Varint THEN Wide(b, n) ELSE C.PutValue(b, kind, n) END
+END PutNumber;
+
+(* Turn everything from place mark on into the contents of field number. *)
+PROCEDURE Fill(VAR b: C.Buffer; mark, number: INTEGER);
+VAR last: INTEGER;
+BEGIN last := b.n; Head(b, number, C.Contents); Wide(b, last - mark); C.Front(b, mark, last)
+END Fill;
+
+PROCEDURE Unknown(VAR b: C.Buffer; number, depth: INTEGER);
+VAR kind, mark, last, i, k, count: INTEGER;
+BEGIN
+  mark := b.n;
+  CASE Pick(4 + ORD(depth > 0)) OF 0: kind := C.Varint | 1: kind := C.Fixed64 | 2: kind := C.Fixed32 | 3: kind := C.Contents | 4: kind := C.StartGroup END;
+  IF kind = C.StartGroup THEN
+    count := Pick(4);
+    FOR i := 1 TO count DO
+      k := Pick(3 + Numbers); IF k = 0 THEN k := 1 ELSIF k = 1 THEN k := 17 ELSIF k = 2 THEN k := 21 ELSE k := strange[k - 3] END; Unknown(b, k, depth - 1)
+    END;
+    last := b.n; Head(b, number, C.StartGroup); C.Front(b, mark, last); Head(b, number, C.EndGroup)
+  ELSIF kind = C.Contents THEN
+    count := 0; CASE Pick(4) OF 0: | 1: count := 1 | 2: count := 5 | 3: count := 40 END; RandomBytes(b, count); Fill(b, mark, number)
+  ELSE Head(b, number, kind); PutNumber(b, kind)
+  END
+END Unknown;
+
+PROCEDURE Letters(VAR b: C.Buffer; s: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(s) - 1 DO C.Put(b, ORD(s[i])) END
+END Letters;
+
+(* Texts, as the bytes of their UTF-8. *)
+PROCEDURE AnyText(VAR b: C.Buffer);
+BEGIN
+  IF Chance(0.95) THEN
+    CASE Pick(7) OF 0: | 1: Letters(b, "a") | 2: Letters(b, "testing") | 3: Letters(b, "Zo\u{c3}\u{ab}") | 4: C.Put(b, 0)
+    | 5: Letters(b, "\u{e2}\u{82}\u{ac}\u{df}\u{bf}\u{e0}\u{a0}\u{80}") | 6: Letters(b, "\u{f0}\u{9f}\u{90}\u{b8}\u{f4}\u{8f}\u{bf}\u{bf}") END
+  ELSE CASE Pick(3) OF 0: C.Put(b, 80H) | 1: Letters(b, "a\u{c3}") | 2: Letters(b, "\u{ed}\u{a0}\u{80}") END
+  END
+END AnyText;
+
+(* One or more fields of T, or unknown ones, for so many fields less than most. *)
+PROCEDURE Message*(VAR b: C.Buffer; depth, most: INTEGER);
+VAR i, count: INTEGER;
+
+  PROCEDURE Field;
+  VAR sort, n, kind, mark, k, count: INTEGER;
+  BEGIN
+    sort := T.Range(rnd, 1, 19); mark := b.n;
+    IF sort = 18 THEN n := strange[Pick(Numbers)]; Unknown(b, n, 3)
+    ELSIF Chance(0.02) THEN n := sort + 20 * Pick(2); Unknown(b, n, 2)          (* perhaps a wrong wire type *)
+    ELSE
+      n := sort + 20 * Pick(2);
+      IF sort < C.Text THEN
+        kind := C.WireType(sort); k := ORD(n < 20); IF k = 0 THEN k := ORD(Chance(0.4)) END;
+        IF k = 1 THEN Head(b, n, kind); PutNumber(b, kind)
+        ELSE
+          count := 0; CASE Pick(4) OF 0: | 1: count := 1 | 2: count := 2 | 3: count := 9 END;
+          FOR k := 1 TO count DO PutNumber(b, kind) END; Fill(b, mark, n)
+        END
+      ELSE
+        IF sort = C.Text THEN AnyText(b)
+        ELSIF sort = C.Message THEN IF depth > 0 THEN Message(b, depth - 1, 6) END
+        ELSE count := 0; CASE Pick(4) OF 0: | 1: count := 1 | 2: count := 7 | 3: count := 40 END; RandomBytes(b, count)
+        END;
+        Fill(b, mark, n)
+      END
+    END
+  END Field;
+
+BEGIN count := Pick(most); FOR i := 1 TO count DO Field END
+END Message;
+
+(* Take count bytes away at a place, as far as there are any, and put another count there. *)
+PROCEDURE Splice(VAR b: C.Buffer; at, away, more: INTEGER);
+VAR i, shift: INTEGER;
+BEGIN
+  IF at + away > b.n THEN away := b.n - at END; shift := more - away;
+  IF shift < 0 THEN FOR i := at + more TO b.n + shift - 1 DO b.at[i] := b.at[i - shift] END
+  ELSIF shift > 0 THEN FOR i := b.n - 1 TO at + away BY -1 DO b.at[i + shift] := b.at[i] END
+  END;
+  INC(b.n, shift)
+END Splice;
+
+(* One to three small mistakes. *)
+PROCEDURE Damage*(VAR b: C.Buffer);
+VAR times, k, at, i, count, state: INTEGER;
+BEGIN
+  times := T.Range(rnd, 1, 4);
+  WHILE times > 0 DO
+    k := Pick(5); at := Pick(b.n + 1);
+    CASE k OF
+      0: i := Pick(256); Splice(b, at, 1, 1); b.at[at] := i
+    | 1: Splice(b, at, T.Range(rnd, 1, 4), 0)
+    | 2: count := T.Range(rnd, 1, 4); Splice(b, at, 0, count); FOR i := 0 TO count - 1 DO b.at[at + i] := T.NextByte(rnd, i, count - i, state) END
+    | 3: i := T.Range(rnd, 1, 40) * 8 MOD 256; INC(i, Pick(8)); Splice(b, at, 0, 1); b.at[at] := i
+    | 4: IF at < b.n THEN b.at[at] := ORD(BITS(b.at[at]) / BITS(LSL(1, Pick(8)))) END
+    END;
+    DEC(times)
+  END
+END Damage;
+
+BEGIN
+  word[0] := 0; word[1] := 1; word[2] := 2; word[3] := 127; word[4] := 128; word[5] := 150; word[6] := 16383; word[7] := 16384;
+  word[8] := 7FFFFFFFH; word[9] := 80000000H; word[10] := 0FFFFFFFFH; word[11] := 100000000H; word[12] := 100000005H; word[13] := LSL(1, 35);
+  word[14] := LSL(1, 53); word[15] := LSL(1, 56) - 1; word[16] := LSL(1, 56); word[17] := 7FFFFFFFFFFFFFFFH; word[18] := ORD({63});
+  word[19] := -1; word[20] := -2; word[21] := -80000000H; word[22] := -80000001H;
+  strange[0] := 18; strange[1] := 19; strange[2] := 20; strange[3] := 38; strange[4] := 99; strange[5] := 2047; strange[6] := 2048;
+  strange[7] := 19000; strange[8] := 1FFFFFFFH
+END Samples.

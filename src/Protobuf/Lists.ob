@@ -1,0 +1,64 @@
+MODULE Protobuf;
+(* Lists of numbers: build one with the Add calls for a repeated field, and read one with Count and the
+   At calls. *)
+IMPORT W := Protobuf.Internal.Wire, M := Bytes.Managed, U := Bits.U64;
+
+CONST Entry = 8; Block = 512;      (* LIMITS.md#blocks-for-copying *)
+
+TYPE
+  (* A list that is being read. *)
+  Table = RECORD done: BYTES; block: ARRAY Block OF BYTE; used: INTEGER END;
+
+PROCEDURE Append(VAR t: Table; x: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  IF t.used = Block THEN t.done := Surrender(t.done) + BYTES(t.block); t.used := 0 END;
+  FOR i := 1 TO Entry DO t.block[t.used] := x MOD 256; INC(t.used); x := ASR(x, 8) END
+END Append;
+
+PROCEDURE Freeze(VAR t: Table; VAR items: BYTES);
+VAR tail: BYTES;
+BEGIN ASSERT(M.Freeze(t.block, t.used, tail) = M.Ok); items := Surrender(t.done) + tail
+END Freeze;
+
+PROCEDURE Item(l: List; index: INTEGER): INTEGER;
+VAR i, x: INTEGER;
+BEGIN
+  FOR i := Entry * index + Entry - 1 TO Entry * index BY -1 DO x := LSL(x, 8) + l.items[i] END
+RETURN x
+END Item;
+
+(** The number of elements of any list. *)
+PROCEDURE Count*(list: List): INTEGER;
+RETURN LEN(list.items) DIV Entry
+END Count;
+
+PROCEDURE AddItem(VAR l: List; x: INTEGER);
+VAR one: ARRAY Entry OF BYTE; i: INTEGER;
+BEGIN
+  FOR i := 0 TO Entry - 1 DO one[i] := x MOD 256; x := ASR(x, 8) END;
+  l.items := Surrender(l.items) + BYTES(one)
+END AddItem;
+
+(* ---- A new list is empty. Add appends one element. ---- *)
+
+(** Append x to the list. *)
+PROCEDURE AddInt*(VAR list: Ints; x: INTEGER);
+BEGIN AddItem(list, x)
+END AddInt;
+
+(** Append x to the list. *)
+PROCEDURE AddWord*(VAR list: Words; x: UINT64);
+BEGIN AddItem(list, U.ToWord(x))
+END AddWord;
+
+(** Append x to the list. *)
+PROCEDURE AddReal*(VAR list: Reals; x: REAL);
+BEGIN AddItem(list, W.RealBits(x))
+END AddReal;
+
+(** Append x to the list. *)
+PROCEDURE AddBool*(VAR list: Bools; x: BOOLEAN);
+BEGIN AddItem(list, ORD(x))
+END AddBool;
+END Protobuf.

@@ -1,0 +1,27 @@
+MODULE Main;
+(* message Person { string name = 1; int32 age = 2; repeated string emails = 3; } *)
+IMPORT P := Protobuf, C := IO.Console, Text;
+
+PROCEDURE Say(s: STRING);
+VAR ignored: INTEGER;
+BEGIN ignored := C.PrintLine(s)
+END Say;
+
+PROCEDURE main(): INTEGER;
+VAR b: P.Builder; data: BYTES; person: P.Message; name: STRING; emails: P.Strings; age, i, at, status: INTEGER;
+BEGIN
+  P.PutString(b, 1, "Ada"); P.PutInt32(b, 2, 36);
+  P.PutString(b, 3, "ada@example.org"); P.PutString(b, 3, "countess@example.org");
+  status := P.Finish(b, data);                                  (* data is what you send *)
+
+  IF status = P.Ok THEN status := P.Parse(data, person, at) END;
+  IF status = P.Ok THEN status := P.GetString(person, 1, name) END;
+  IF status = P.Ok THEN status := P.GetInt32(person, 2, age) END;
+  IF status = P.Ok THEN status := P.GetStrings(person, 3, emails) END;
+  IF status # P.Ok THEN Say(P.Describe(status))
+  ELSE
+    Say(name + ", " + Text.FromInt(age));
+    FOR i := 0 TO P.Count(emails) - 1 DO Say(P.StringAt(emails, i)) END
+  END
+RETURN status END main;
+END Main.
